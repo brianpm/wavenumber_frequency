@@ -29,16 +29,130 @@ This makes the two modules importable from anywhere (`import wavenumber_frequenc
 
 ## Spectra
 
-The file `wavenumber_frequency_functions.py` contains all the functions needed to produce "wheeler-kiladis diagrams." There are lots of notes included, including some directly copied from NCL's source code. 
+The file `wavenumber_frequency_functions.py` contains all the functions needed to produce "wheeler-kiladis diagrams." There are lots of notes included, including some directly copied from NCL's source code.
 
+A Wheeler-Kiladis diagram takes three steps: compute the raw power, estimate a smooth background from it, and divide one by the other.
 
-The file `examples/example_analysis_script.py` shows a skeletal start to analysis. I have omitted the data preparation, but it could be as simple as using `x = xarray.open_dataset()['precip']`. 
+```python
+import numpy as np
+import xarray as xr
+import wavenumber_frequency_functions as wf
 
-The file `examples/example_analysis_like_ncl.py` shows an example that tries to reproduce the basic example from NCL. This is probably the place to start. I am even including the data file in the github (`data/OLR.12hr_2yrs.wheeler.nc`), which I obtained from Dennis Shea / NCL. The output for me, using python 3.8, are these two plots:
+# the included test data: twice-daily OLR with dimensions (time, lat, lon)
+x = xr.open_dataset("data/OLR.12hr_2yrs.wheeler.nc", decode_times=False)["olr"]
+
+# 1. raw power -> (component, wavenumber, frequency)
+power = wf.spacetime_power(
+    x,
+    segsize=96,                 # length of each time segment, in days
+    noverlap=65,                # overlap of consecutive segments, in days
+    spd=2,                      # samples per day
+    latitude_bounds=(-15, 15),
+    dosymmetries=True,          # separate symmetric and antisymmetric components
+    rmvLowFrq=True,             # remove periods longer than one segment
+)
+
+# 2. background: average the two components, then smooth many times
+background = wf.smooth_wavefreq(power.mean("component"), kern=wf.simple_smooth_kernel(), nsmooth=50, freq_name="frequency")
+
+# 3. normalized spectra
+normalized = power / background
+symmetric = normalized.sel(component="symmetric")
+antisymmetric = normalized.sel(component="antisymmetric")
+```
+
+### Input
+
+`spacetime_power` takes an xarray `DataArray` with dimensions named `time`, `lat` and `lon`.
+
+- The data is assumed to be evenly sampled in time; the time coordinate is not used, so say how many samples there are per day with `spd`.
+- Latitudes should run from south to north (`latitude_bounds` is given as `(south, north)`), and for `dosymmetries=True` they must be symmetric about the equator.
+- Missing values are not handled correctly. Fill or interpolate them first.
+- The data should be in memory (call `.compute()` on a dask-backed array).
+
+### Options
+
+| Argument | Default | Meaning |
+|---|---|---|
+| `segsize` | 96 | length of each time segment, in days |
+| `noverlap` | 60 | overlap of consecutive segments, in days |
+| `spd` | 1 | samples per day (1 for daily means, 4 for 6-hourly data) |
+| `latitude_bounds` | `None` | `(south, north)` latitudes to use; all latitudes if not given |
+| `dosymmetries` | `False` | split the data into parts that are symmetric and antisymmetric about the equator |
+| `rmvLowFrq` | `False` | remove periods longer than one segment (frequencies below `1 / segsize` cycles per day) from the data before it is split into segments |
+| `lataggreg` | `'sum'` | how the spectra at each latitude are combined: `'sum'` (as in NCL) or `'mean'` |
+
+`regional`, `lon_taper` and `time_taper` are described under [Regional spectra](#regional-spectra).
+
+### Output
+
+The result is power as a function of `wavenumber` and `frequency`, averaged over the time segments and combined over latitude. With `dosymmetries=True` there is also a `component` dimension with the values `symmetric` and `antisymmetric`.
+
+- `wavenumber` is zonal wavenumber. Positive is eastward, negative is westward.
+- `frequency` is in cycles per day and runs from minus to plus the Nyquist frequency (`spd / 2`). The spacing is `1 / segsize`.
+- Power at zero frequency is not meaningful, because the mean and trend of each segment are removed. Mask it before plotting.
+- The choice of `lataggreg` scales the raw power by a constant and does not change the normalized spectra.
+
+### Background
+
+`smooth_wavefreq` applies a small smoothing kernel (`simple_smooth_kernel`, a 5-point stencil) `nsmooth` times, separately to the positive and negative frequencies. The background should be estimated from the average of the symmetric and antisymmetric power, as above. Two alternatives are included:
+
+```python
+# more smoothing passes at low frequency than at high frequency
+background = wf.smooth_wavefreq_frequency_dependent(power.mean("component"), freq_name="frequency")
+
+# fit a smooth model: method is 'polynomial', 'rednoise' or 'hybrid'
+background = wf.estimate_background_parametric(power.mean("component"), method="polynomial", freq_name="frequency")
+```
+
+### Plotting
+
+`genDispersionCurves` returns the shallow-water dispersion curves to draw on the diagram. Both outputs have shape (wave type, equivalent depth, wavenumber); the default equivalent depths are 50, 25 and 12 m. Wave types 0-2 are antisymmetric (MRG, IG, EIG) and 3-5 are symmetric (Kelvin, ER, IG).
+
+```python
+import matplotlib.pyplot as plt
+
+z = symmetric.sel(wavenumber=slice(-15, 15), frequency=slice(0.01, 0.8)).transpose("frequency", "wavenumber")
+fig, ax = plt.subplots()
+img = ax.contourf(z.wavenumber, z.frequency, z, levels=np.linspace(0.2, 3.0, 16), cmap="Spectral_r", extend="both")
+
+swfreq, swwn = wf.genDispersionCurves()
+swfreq = np.where(swfreq == 1e20, np.nan, swfreq)   # 1e20 marks points with no solution
+swwn = np.where(swwn == 1e20, np.nan, swwn)
+for wave in (3, 4, 5):                               # use (0, 1, 2) for the antisymmetric component
+    for depth in range(3):
+        ax.plot(swwn[wave, depth], swfreq[wave, depth], color="darkgray")
+ax.axvline(0, linestyle="dashed", color="lightgray")
+ax.set(xlim=(-15, 15), ylim=(0, 0.8), xlabel="zonal wavenumber", ylabel="frequency (cycles per day)")
+fig.colorbar(img)
+```
+
+### Examples and scripts
+
+The file `examples/example_analysis_like_ncl.py` does all of the above and tries to reproduce the basic example from NCL. This is probably the place to start. I am even including the data file in the github (`data/OLR.12hr_2yrs.wheeler.nc`), which I obtained from Dennis Shea / NCL. The output for me, using python 3.12, are these two plots:
 
 ![symmetric](examples/example_symmetric_plot.png "Symmetric Component")
 
 ![anti-symmetric](examples/example_asymmetric_plot.png "Anti-Symmetric Component")
+
+The file `examples/example_analysis_script.py` shows a skeletal start to analysis. I have omitted the data preparation, but it could be as simple as using `x = xarray.open_dataset()['precip']`.
+
+For model output there is a command-line driver. It takes a file, or a directory together with `--hfil` to select the history stream, works out the sampling rate from the time coordinate, saves the raw spectra and the background to a netCDF file, and makes the two plots:
+
+```
+python scripts/analysis_like_ncl_save_output.py /path/to/history/files FLUT --hfil h2 --case mycase --ofil spectra_mycase_FLUT.nc
+```
+
+### Notes
+
+At this point, I believe this approach produces results that are _very_ similar to NCL. This has only been tested, however, using daily mean precipitation from climate model output and the twice-daily example data. Missing/invalid data may not be handled correctly. Other variables should be fine because I do not think there are any hard-coded values or assumptions about the physical units, but I haven't tested.
+
+The module turns on debug logging when it is imported, which makes other libraries verbose too. To quiet it:
+
+```python
+import logging
+logging.disable(logging.INFO)
+```
 
 ### Regional spectra
 
@@ -63,9 +177,6 @@ They estimate the background separately for each longitude sector. Things to kee
 - The longitudes must be evenly spaced with no jump, and the spacing must divide 360. For a sector that crosses the end of the longitude axis, roll the data first.
 - Without `regional=True`, a subset of longitudes is treated as periodic and the wavenumber coordinate counts cycles per domain.
 - Tapering and zero-padding lower the total power.
-
-
-At this point, I believe this approach produces results that are _very_ similar to NCL. This has only been tested, however, using daily mean precipitation from climate model output and the twice-daily example data. Missing/invalid data may not be handled correctly. Other variables should be fine because I do not think there are any hard-coded values or assumptions about the physical units, but I haven't tested.
 
 ## Wave filtering
 
