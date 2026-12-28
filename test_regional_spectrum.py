@@ -50,15 +50,32 @@ for d, name in ((+1, "east"), (-1, "west")):
     ok = peak(a) == (d * 6.0, 0.125) and a.identical(b)
     report(f"global_{name}", ok, f"peak={peak(a)}, regional=True identical={a.identical(b)}")
 
-# 2. 120-degree window: local wavenumber 2 is reported as global wavenumber 6
+# 2. 120-degree window, global wavenumber 5 (1.67 cycles in the window): the default counts
+#    cycles per domain; regional=True reports integer planetary wavenumber.
 for d, name in ((+1, "east"), (-1, "west")):
-    x = wave(6, d, WINDOW)
-    local, glob = spacetime_power(x, **KW), spacetime_power(x, regional=True, **KW)
-    ok = peak(local) == (d * 2.0, 0.125) and peak(glob) == (d * 6.0, 0.125)
+    x = wave(5, d, WINDOW)
+    local = spacetime_power(x, **KW)
+    glob = spacetime_power(x, regional=True, lon_taper=1.0, **KW)
+    ok = (peak(local) == (d * 2.0, 0.125) and peak(glob) == (d * 5.0, 0.125)
+          and glob.wavenumber.values.tolist() == list(range(-72, 73)))
     report(f"regional_{name}", ok, f"default peak={peak(local)}, regional peak={peak(glob)}")
 
-# 3. A wave that does not fit the window (k=5: 1.67 cycles) leaks; the zonal taper cuts
-#    the leakage into the opposite propagation direction.
+# 3. regional=True is the spectrum of the global field multiplied by a window that is zero
+#    outside the domain (Dias et al. 2013), and every third wavenumber of it is the
+#    cycles-per-domain spectrum of the tapered window, scaled by (48/144)**2.
+full = wave(5, +1, GLOBAL)
+sector = dict(lon=slice(60, 179.9))
+hann = xr.DataArray(np.hanning(48), dims="lon", coords={"lon": full.lon.sel(**sector)})
+regional = spacetime_power(full.sel(**sector), regional=True, lon_taper=1.0, **KW)
+windowed_global = spacetime_power(full * hann.reindex(lon=full.lon, fill_value=0.0), **KW)
+per_domain = spacetime_power(full.sel(**sector) * hann, **KW)
+err1 = float(abs(regional - windowed_global).max() / windowed_global.max())
+ratio = regional.sel(wavenumber=per_domain.wavenumber.values * 3).values / per_domain.values
+err2 = float(abs(ratio / (48 / 144) ** 2 - 1).max())
+report("regional_equals_windowed_global", err1 < 1e-12 and err2 < 1e-9,
+       f"vs windowed global field: {err1:.1e}; vs cycles-per-domain spectrum: {err2:.1e}")
+
+# 4. The zonal taper cuts the leakage into the opposite propagation direction.
 x = wave(5, +1, WINDOW)
 share = {}
 for label, frac in (("none", None), ("hann", 1.0)):
@@ -67,13 +84,13 @@ for label, frac in (("none", None), ("hann", 1.0)):
 report("lon_taper_leakage", share["hann"] < 0.1 * share["none"],
        f"westward share of power at 1/8 cpd: no taper {share['none']:.4f}, Hann {share['hann']:.4f}")
 
-# 4. Odd number of longitudes (no Nyquist wavenumber)
+# 5. Odd number of longitudes (no Nyquist wavenumber)
 for d, name in ((+1, "east"), (-1, "west")):
     p = spacetime_power(wave(6, d, np.arange(143) * 360 / 143), **KW)
     ok = peak(p) == (d * 6.0, 0.125) and p.wavenumber.values.tolist() == list(range(-71, 72))
     report(f"odd_nlon_{name}", ok, f"peak={peak(p)}, wavenumbers {int(p.wavenumber[0])}..{int(p.wavenumber[-1])}")
 
-# 5. regional=True refuses unevenly spaced longitudes
+# 6. regional=True refuses unevenly spaced longitudes
 try:
     spacetime_power(wave(6, +1, np.r_[WINDOW[:-1], 130.0]), regional=True, **KW)
     raised = False
@@ -81,7 +98,7 @@ except ValueError:
     raised = True
 report("regional_uneven_lon", raised, "uneven longitudes raise ValueError")
 
-# 6. time_taper: 1.0 is a full Hann window; the default is unchanged; Dias & Kiladis (2014)
+# 7. time_taper: 1.0 is a full Hann window; the default is unchanged; Dias & Kiladis (2014)
 #    settings (44-day segments overlapping by 10 days, Hann in time and longitude) run.
 x = wave(6, +1, WINDOW)
 dk = spacetime_power(x, segsize=44, noverlap=10, spd=1, lataggreg="mean", regional=True, lon_taper=1.0, time_taper=1.0)

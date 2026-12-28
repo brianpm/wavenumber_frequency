@@ -867,10 +867,15 @@ def spacetime_power(
     lataggreg: latitude aggregation, function to aggregate spectra at latitudes. NCL uses 'sum', but 'mean' is probably better.
 
     regional: if True, data covers only part of a latitude circle (e.g. 120 degrees of longitude).
-              The FFT then resolves cycles per domain; the returned wavenumber coordinate is
-              converted to global zonal wavenumber by multiplying by 360/(nlon*dlon), so it is
-              spaced by 360/extent (3 for a 120-degree domain). Needs evenly spaced longitudes
-              in degrees. With the default (False) the data is taken to span the full circle.
+              The data is treated as a global field that is zero outside the domain: it is
+              zero-padded in longitude to the full circle before the transform, so the returned
+              wavenumber coordinate is integer planetary wavenumber, as for global data. This is
+              the localized spectrum of Dias et al. (2013, doi:10.1002/grl.50308) and Dias and
+              Kiladis (2014, doi:10.1002/2014GL061476) when combined with lon_taper=1.0. The
+              resolution is still 360/extent wavenumbers (3 for 120 degrees), so neighbouring
+              wavenumbers are not independent. Needs evenly spaced longitudes in degrees whose
+              spacing divides 360. With the default (False) the data is taken to span the full
+              circle, and the wavenumber coordinate counts cycles per domain.
 
     lon_taper: fraction of the longitude points to taper toward zero with a split cosine bell,
                half at each end (1.0 is a full Hann window). A regional domain is not periodic
@@ -908,11 +913,16 @@ def spacetime_power(
 
     if regional:
         dlon = np.diff(data["lon"].values)
-        lon_extent = abs(dlon[0]) * data.sizes["lon"]
-        if not np.allclose(dlon, dlon[0]) or lon_extent > 360 * (1 + 1e-6):
+        n_circle = int(round(360 / abs(dlon[0])))  # longitudes in a full circle
+        if (
+            not np.allclose(dlon, dlon[0])
+            or not np.isclose(n_circle * abs(dlon[0]), 360)
+            or data.sizes["lon"] > n_circle
+        ):
             raise ValueError(
-                "regional=True needs evenly spaced longitudes in degrees spanning at most 360; "
-                f"got spacing {dlon.min()} to {dlon.max()} and extent {lon_extent}"
+                "regional=True needs evenly spaced longitudes in degrees, with a spacing that "
+                f"divides 360 and at most one full circle; got spacing {dlon.min()} to "
+                f"{dlon.max()} and {data.sizes['lon']} points"
             )
 
     if latitude_bounds is not None:
@@ -1016,7 +1026,9 @@ def spacetime_power(
 
     # Do the transform using 2D FFT
     # - normalize by dimension sizes
-    z = np.fft.fft2(x_wintap, axes=(2, 3)) / (lon_size * segsize)
+    # n_wave > lon_size zero-pads in longitude (regional=True)
+    n_wave = n_circle if regional else lon_size
+    z = np.fft.fft2(x_wintap, s=(n_wave, segsize), axes=(2, 3)) / (n_wave * segsize)
 
     # NOTE: with this normalization, the power spectral density should
     #       be calculated as np.abs(z)**2 * dlon * dt * lon_size * segsize
@@ -1054,7 +1066,7 @@ def spacetime_power(
         coords={
             "time": x_wintap["time"],
             "lat": x_wintap["lat"],
-            "wavenumber": np.fft.fftfreq(lon_size, 1 / lon_size),
+            "wavenumber": np.fft.fftfreq(n_wave, 1 / n_wave),
             "frequency": np.fft.fftfreq(segsize, 1 / spd),
         },
     )
@@ -1089,9 +1101,6 @@ def spacetime_power(
     z_pee = resolveWavesHayashi(z, segsize // spd, spd)
     # z_pee is spectral power already.
     # z_pee is a DataArray w/ coordinate vars for wavenumber & frequency
-    if regional:
-        # cycles per domain -> cycles per latitude circle
-        z_pee = z_pee.assign_coords(wavenumber=z_pee["wavenumber"] * (360.0 / lon_extent))
 
     # average over all available segments and sum over latitude
     # OUTPUT DEPENDS ON SYMMETRIES
