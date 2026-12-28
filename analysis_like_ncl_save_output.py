@@ -1,4 +1,5 @@
 import argparse
+from datetime import date
 from pathlib import Path
 
 import numpy as np
@@ -6,6 +7,7 @@ import xarray as xr
 # our local module:
 import wavenumber_frequency_functions as wf
 import matplotlib as mpl
+mpl.use('Agg')  # no display needed: figures are only written to file
 import matplotlib.pyplot as plt
 
 def wf_analysis(x, **kwargs):
@@ -35,6 +37,10 @@ def wf_analysis(x, **kwargs):
         z2_sym.name = "symmetric"
         z2_asy.name = "antisymmetric"
         dsout = xr.Dataset({"symmetric": z2_sym, "antisymmetric":z2_asy, "background":background})
+        # metadata to document how the file was made
+        dsout.attrs['background_smoothing'] = "smooth_wavefreq, simple_smooth_kernel, nsmooth=50"
+        dsout.attrs['source_script'] = Path(__file__).name
+        dsout.attrs['creation_date'] = date.today().isoformat()
         dsout.to_netcdf(ofil)
         print(f"Save is complete: {ofil}")        
     return nspec_sym, nspec_asy
@@ -120,6 +126,10 @@ if __name__ == "__main__":
     #
     # input from arguments
     #
+    # ifil : str or Path
+    #   Either a file or a directory.
+    #   If a directory, then must also include hfil for searching for nc files.
+    #
     parser = argparse.ArgumentParser()
     parser.add_argument("ifil")
     parser.add_argument("vname")
@@ -159,8 +169,9 @@ if __name__ == "__main__":
                 'latitude_bounds': latBound, 
                 'dosymmetries': True, 
                 'rmvLowFrq':True,
+                'lataggreg':'mean',
                 'save': True}
-    if "ofil" in args:
+    if args.ofil:
         print(f"Output file specified: {args.ofil}")
         opt['ofil'] = args.ofil
     # in this example, the smoothing & normalization will happen and use defaults
@@ -168,13 +179,11 @@ if __name__ == "__main__":
     #
     # Plots ... sort of matching NCL, but not worrying much about customizing.
     #
-    if "case" in args:
-        casename = args.case
-    else:
-        casename = "example"
-    outPlotName = f"{casename}_{vari}_{args.hfil}_symmetric_plot.png"
+    # argparse sets missing options to None, so drop them from the file name
+    plotPrefix = "_".join(p for p in (args.case or "example", vari, args.hfil) if p)
+    outPlotName = f"{plotPrefix}_symmetric_plot.png"
     plot_normalized_symmetric_spectrum(symComponent, outPlotName)
     print(f"Output figure 1: {outPlotName}")
-    outPlotName = f"{casename}_{vari}_{args.hfil}_asymmetric_plot.png"
+    outPlotName = f"{plotPrefix}_asymmetric_plot.png"
     plot_normalized_asymmetric_spectrum(asymComponent, outPlotName)
     print(f"Output figure 2: {outPlotName}")
