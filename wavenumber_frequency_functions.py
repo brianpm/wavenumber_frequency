@@ -758,7 +758,9 @@ def resolveWavesHayashi(varfft: xr.DataArray, nDayWin: int, spd: int) -> xr.Data
         raise ValueError("STOP")
 
     nshape = list(dimvf)
-    nshape[k_dim_index] += 1
+    # wavenumbers -mlon//2 ... mlon//2: mlon+1 values if mlon is even (the Nyquist
+    # wavenumber appears at both ends), mlon values if it is odd (no Nyquist).
+    nshape[k_dim_index] = 2 * (mlon // 2) + 1
     nshape[f_dim_index] += 1
     logging.debug(f"[Hayashi] The nshape ends up being {nshape}")
     # this is a reordering, use Ellipsis to allow arbitrary number of dimensions,
@@ -794,7 +796,7 @@ def resolveWavesHayashi(varfft: xr.DataArray, nDayWin: int, spd: int) -> xr.Data
     )
     logging.debug(f"[Hayashi] put into DataArray")
     # add meta data for use upon return
-    wave = np.arange(-mlon // 2, (mlon // 2) + 1, 1, dtype=int)
+    wave = np.arange(-(mlon // 2), (mlon // 2) + 1, 1, dtype=int)
     freq = (
         np.linspace(-1 * nDayWin * spd / 2, nDayWin * spd / 2, (nDayWin * spd) + 1)
         / nDayWin
@@ -843,7 +845,10 @@ def spacetime_power(
     latitude_bounds=None,
     dosymmetries=False,
     rmvLowFrq=False,
-    lataggreg='sum'
+    lataggreg='sum',
+    regional=False,
+    lon_taper=None,
+    time_taper=0.1,
 ):
     """Perform space-time spectral decomposition and return power spectrum following Wheeler-Kiladis approach.
 
@@ -860,6 +865,26 @@ def spacetime_power(
     rmvLowFrq: if True, remove frequencies < 1/segsize from data.
 
     lataggreg: latitude aggregation, function to aggregate spectra at latitudes. NCL uses 'sum', but 'mean' is probably better.
+
+    regional: if True, data covers only part of a latitude circle (e.g. 120 degrees of longitude).
+              The data is treated as a global field that is zero outside the domain: it is
+              zero-padded in longitude to the full circle before the transform, so the returned
+              wavenumber coordinate is integer planetary wavenumber, as for global data. This is
+              the localized spectrum of Dias et al. (2013, doi:10.1002/grl.50308) and Dias and
+              Kiladis (2014, doi:10.1002/2014GL061476) when combined with lon_taper=1.0. The
+              resolution is still 360/extent wavenumbers (3 for 120 degrees), so neighbouring
+              wavenumbers are not independent. Needs evenly spaced longitudes in degrees whose
+              spacing divides 360. With the default (False) the data is taken to span the full
+              circle, and the wavenumber coordinate counts cycles per domain.
+
+    lon_taper: fraction of the longitude points to taper toward zero with a split cosine bell,
+               half at each end (1.0 is a full Hann window). A regional domain is not periodic
+               in longitude, and tapering reduces the resulting leakage across wavenumbers.
+               Default (None) is no taper. Tapering lowers the total power.
+
+    time_taper: fraction of each time segment tapered with a split cosine bell. The default
+                (0.1) follows NCL; 1.0 is a full Hann window, as used with lon_taper=1.0 for
+                the regional spectra of Dias and Kiladis (2014, doi:10.1002/2014GL061476).
 
     Method
     ------
@@ -885,6 +910,20 @@ def spacetime_power(
     # convert from days to time steps
     segsize = spd*segsize
     noverlap = spd*noverlap
+
+    if regional:
+        dlon = np.diff(data["lon"].values)
+        n_circle = int(round(360 / abs(dlon[0])))  # longitudes in a full circle
+        if (
+            not np.allclose(dlon, dlon[0])
+            or not np.isclose(n_circle * abs(dlon[0]), 360)
+            or data.sizes["lon"] > n_circle
+        ):
+            raise ValueError(
+                "regional=True needs evenly spaced longitudes in degrees, with a spacing that "
+                f"divides 360 and at most one full circle; got spacing {dlon.min()} to "
+                f"{dlon.max()} and {data.sizes['lon']} points"
+            )
 
     if latitude_bounds is not None:
         assert isinstance(latitude_bounds, tuple)
@@ -975,16 +1014,21 @@ def spacetime_power(
     )
     # 3. Taper in time to make the signal periodic, as required for FFT.
     # taper = np.hanning(segsize)  # WK seem to use some kind of stretched out hanning window; unclear if it matters
-    taper = split_hann_taper(segsize, 0.1)  # try to replicate NCL's
+    taper = split_hann_taper(segsize, time_taper)  # default 0.1 replicates NCL's
     x_wintap = x_win * taper  # would do XTAPER = (X - X.mean())*series_taper + X.mean()
     # But since we have removed the mean, taper going to 0 is equivalent to taper going to the mean.
     logging.debug(
         f"[spacetime_power] x_wintap variance of segments: {np.var(x_wintap, axis=(1,2,3)).values}"
     )
 
+    if lon_taper:
+        x_wintap = x_wintap * xr.DataArray(split_hann_taper(lon_size, lon_taper), dims="lon")
+
     # Do the transform using 2D FFT
     # - normalize by dimension sizes
-    z = np.fft.fft2(x_wintap, axes=(2, 3)) / (lon_size * segsize)
+    # n_wave > lon_size zero-pads in longitude (regional=True)
+    n_wave = n_circle if regional else lon_size
+    z = np.fft.fft2(x_wintap, s=(n_wave, segsize), axes=(2, 3)) / (n_wave * segsize)
 
     # NOTE: with this normalization, the power spectral density should
     #       be calculated as np.abs(z)**2 * dlon * dt * lon_size * segsize
@@ -1022,7 +1066,7 @@ def spacetime_power(
         coords={
             "time": x_wintap["time"],
             "lat": x_wintap["lat"],
-            "wavenumber": np.fft.fftfreq(lon_size, 1 / lon_size),
+            "wavenumber": np.fft.fftfreq(n_wave, 1 / n_wave),
             "frequency": np.fft.fftfreq(segsize, 1 / spd),
         },
     )
