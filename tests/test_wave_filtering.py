@@ -12,7 +12,7 @@ import numpy as np
 import xarray as xr
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE.parent))  # the modules are in the repo root
 
 from wave_filtering import (
     RIOS_BERRIOS_FILTERS,
@@ -28,10 +28,10 @@ from wave_filtering import (
     wave_variance_dispersion,
 )
 
-TEST_NC = HERE / "OLR.12hr_2yrs.wheeler.nc"
+TEST_NC = HERE.parent / "data" / "OLR.12hr_2yrs.wheeler.nc"
 SPD = 2.0  # OLR test file is 12-hourly
 PAD = 700
-CHECKPOINT_DIR = HERE.parent / "cam_wk_spectra" / "checkpoints"
+CHECKPOINT_DIR = HERE / "output"  # mask-overlay plots; ignored by git
 
 PASS = 0
 FAIL = 0

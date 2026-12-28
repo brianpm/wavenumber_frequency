@@ -4,14 +4,17 @@ Two ways to use wave_filtering.py:
   1. filter_wave(): one call; averages over latitude and applies a wavenumber-period box.
   2. The building blocks, to keep latitude and use a dispersion-curve mask.
 """
+from pathlib import Path
+
 import matplotlib.pyplot as plt
 import xarray as xr
 
 import wave_filtering as wf
 
+HERE = Path(__file__).resolve().parent
 SPD = 2  # samples per day
 # The time coordinate must be numeric (here: days), so do not decode it.
-olr = xr.open_dataset("OLR.12hr_2yrs.wheeler.nc", decode_times=False)["olr"]
+olr = xr.open_dataset(HERE.parent / "data" / "OLR.12hr_2yrs.wheeler.nc", decode_times=False)["olr"]
 
 # 1. Kelvin band of the 10S-10N mean -> (time, lon)
 kelvin = wf.filter_wave(olr, "kelvin", spd=SPD, lat_bounds=(-10, 10))
@@ -32,4 +35,4 @@ std = kelvin_3d.std("time")
 m2 = ax2.pcolormesh(std.lon, std.lat, std, cmap="viridis")
 ax2.set(title="Std. dev. of Kelvin-filtered OLR at each latitude", xlabel="longitude", ylabel="latitude")
 fig.colorbar(m2, ax=ax2, label="W m$^{-2}$")
-fig.savefig("example_wave_filtering_plot.png", dpi=110)
+fig.savefig(HERE / "example_wave_filtering_plot.png", dpi=110)

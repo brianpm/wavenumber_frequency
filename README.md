@@ -4,16 +4,41 @@ A pretty straightforward implementation of the wavenumber-frequency spectral ana
 
 The approach closely follows the NCL implementation. The main difference is that the filtering rule is simpler here. 
 
+## Installation
+
+```
+git clone https://github.com/brianpm/wavenumber_frequency.git
+cd wavenumber_frequency
+pip install -e ".[examples]"
+```
+
+This makes the two modules importable from anywhere (`import wavenumber_frequency_functions`, `import wave_filtering`). It needs numpy, scipy and xarray; the `examples` extra adds matplotlib and netCDF4 for the examples, scripts and tests. Without installing, add the repository directory to `PYTHONPATH` or `sys.path`.
+
+## Layout
+
+| Path | Contents |
+|---|---|
+| `wavenumber_frequency_functions.py` | space-time spectra, background estimates, dispersion curves |
+| `wave_filtering.py` | filter a field to one wave type |
+| `examples/` | example scripts and the figures they produce |
+| `scripts/` | command-line drivers that take a data file as argument |
+| `tests/` | check scripts, each run with `python tests/<name>.py` |
+| `notebooks/` | exploratory notebooks |
+| `data/` | twice-daily OLR test data from NCL |
+| `figures/` | spectra from CAM simulations, kept for reference |
+
+## Spectra
+
 The file `wavenumber_frequency_functions.py` contains all the functions needed to produce "wheeler-kiladis diagrams." There are lots of notes included, including some directly copied from NCL's source code. 
 
 
-The file `example_analysis_script.py` shows a skeletal start to analysis. I have omitted the data preparation, but it could be as simple as using `x = xarray.open_dataset()['precip']`. 
+The file `examples/example_analysis_script.py` shows a skeletal start to analysis. I have omitted the data preparation, but it could be as simple as using `x = xarray.open_dataset()['precip']`. 
 
-The file `example_analysis_like_ncl.py` shows an example that tries to reproduce the basic example from NCL. This is probably the place to start. I am even including the data file in the github, which I obtained from Dennis Shea / NCL. The output for me, using python 3.8, are these two plots:
+The file `examples/example_analysis_like_ncl.py` shows an example that tries to reproduce the basic example from NCL. This is probably the place to start. I am even including the data file in the github (`data/OLR.12hr_2yrs.wheeler.nc`), which I obtained from Dennis Shea / NCL. The output for me, using python 3.8, are these two plots:
 
-![symmetric](example_symmetric_plot.png "Symmetric Component")
+![symmetric](examples/example_symmetric_plot.png "Symmetric Component")
 
-![anti-symmetric](example_asymmetric_plot.png "Anti-Symmetric Component")
+![anti-symmetric](examples/example_asymmetric_plot.png "Anti-Symmetric Component")
 
 ### Regional spectra
 
@@ -53,7 +78,7 @@ import xarray as xr
 import wave_filtering as wf
 
 # the time coordinate must be numeric (here: days), so do not decode it
-olr = xr.open_dataset("OLR.12hr_2yrs.wheeler.nc", decode_times=False)["olr"]
+olr = xr.open_dataset("data/OLR.12hr_2yrs.wheeler.nc", decode_times=False)["olr"]
 
 kelvin = wf.filter_wave(olr, "kelvin", spd=2, lat_bounds=(-10, 10))  # (time, lon)
 ```
@@ -75,9 +100,9 @@ mask = wf.build_dispersion_mask(z.wavenumber, z.frequency, "kelvin")
 kelvin_3d = wf.trim_padding(wf.apply_mask_ifft(z, mask), ntime, x.time, x.lon)  # (time, lat, lon)
 ```
 
-The file `example_wave_filtering.py` runs both on the included OLR data:
+The file `examples/example_wave_filtering.py` runs both on the included OLR data:
 
-![wave filtering](example_wave_filtering_plot.png "Kelvin-filtered OLR")
+![wave filtering](examples/example_wave_filtering_plot.png "Kelvin-filtered OLR")
 
 The masks available are:
 
@@ -91,4 +116,4 @@ The masks available are:
 
 A note on signs: the spectrum from `fft_spacetime` is raw `numpy.fft.fft2` output, where an eastward wave sits at `sign(k) * sign(f) < 0`. That is the opposite of the plotting convention used by `spacetime_power` (positive wavenumber is eastward). All the masks above are already in the `fft_spacetime` layout. If you build your own mask from the plotting convention, flip the sign of the wavenumber first.
 
-`test_wave_filtering.py` checks the filters against synthetic waves and the included OLR data (`python test_wave_filtering.py`). One of its checks compares against the `tropical_diagnostics` package and fails if that package is not installed.
+`tests/test_wave_filtering.py` checks the filters against synthetic waves and the included OLR data (`python tests/test_wave_filtering.py`). One of its checks compares against the `tropical_diagnostics` package and fails if that package is not installed.

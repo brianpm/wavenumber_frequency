@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import numpy as np
 import xarray as xr
 # our local module:
@@ -97,7 +99,8 @@ if __name__ == "__main__":
     #
     # input file -- could make this a CLI argument
     #
-    fili = "OLR.12hr_2yrs.wheeler.nc" 
+    here = Path(__file__).resolve().parent
+    fili = here.parent / "data" / "OLR.12hr_2yrs.wheeler.nc"
     vari = "olr"
     #
     # Loading data ... example is very simple
@@ -124,8 +127,8 @@ if __name__ == "__main__":
     #
     # Plots ... sort of matching NCL, but not worrying much about customizing.
     #
-    outPlotName = "example_symmetric_plot.png"
+    outPlotName = here / "example_symmetric_plot.png"
     plot_normalized_symmetric_spectrum(symComponent, outPlotName)
 
-    outPlotName = "example_asymmetric_plot.png"
+    outPlotName = here / "example_asymmetric_plot.png"
     plot_normalized_asymmetric_spectrum(asymComponent, outPlotName)

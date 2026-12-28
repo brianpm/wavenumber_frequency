@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "wavenumber_frequency"
+version = "0.1.0"
+description = "Wheeler-Kiladis wavenumber-frequency spectra and wave filtering with xarray"
+readme = "README.md"
+license = {file = "LICENSE"}
+authors = [{name = "Brian Medeiros"}]
+requires-python = ">=3.9"
+dependencies = ["numpy", "scipy", "xarray"]
+
+[project.optional-dependencies]
+# to read the bundled data and run the examples, scripts and tests
+examples = ["matplotlib", "netCDF4"]
+
+[project.urls]
+Repository = "https://github.com/brianpm/wavenumber_frequency"
+
+[tool.setuptools]
+# two single-file modules in the repo root, imported by name:
+#   import wavenumber_frequency_functions, wave_filtering
+py-modules = ["wavenumber_frequency_functions", "wave_filtering"]
