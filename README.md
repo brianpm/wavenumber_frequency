@@ -129,7 +129,7 @@ fig.colorbar(img)
 
 ### Examples and scripts
 
-The file `examples/example_analysis_like_ncl.py` does all of the above and tries to reproduce the basic example from NCL. This is probably the place to start. I am even including the data file in the github (`data/OLR.12hr_2yrs.wheeler.nc`), which I obtained from Dennis Shea / NCL. The output for me, using python 3.8, are these two plots:
+The file `examples/example_analysis_like_ncl.py` does all of the above and tries to reproduce the basic example from NCL. This is probably the place to start. I am even including the data file in the github (`data/OLR.12hr_2yrs.wheeler.nc`), which I obtained from Dennis Shea / NCL. The output for me, using python 3.12, are these two plots:
 
 ![symmetric](examples/example_symmetric_plot.png "Symmetric Component")
 
