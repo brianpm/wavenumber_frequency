@@ -848,6 +848,7 @@ def spacetime_power(
     lataggreg='sum',
     regional=False,
     lon_taper=None,
+    time_taper=0.1,
 ):
     """Perform space-time spectral decomposition and return power spectrum following Wheeler-Kiladis approach.
 
@@ -875,6 +876,10 @@ def spacetime_power(
                half at each end (1.0 is a full Hann window). A regional domain is not periodic
                in longitude, and tapering reduces the resulting leakage across wavenumbers.
                Default (None) is no taper. Tapering lowers the total power.
+
+    time_taper: fraction of each time segment tapered with a split cosine bell. The default
+                (0.1) follows NCL; 1.0 is a full Hann window, as used with lon_taper=1.0 for
+                the regional spectra of Dias and Kiladis (2014, doi:10.1002/2014GL061476).
 
     Method
     ------
@@ -999,7 +1004,7 @@ def spacetime_power(
     )
     # 3. Taper in time to make the signal periodic, as required for FFT.
     # taper = np.hanning(segsize)  # WK seem to use some kind of stretched out hanning window; unclear if it matters
-    taper = split_hann_taper(segsize, 0.1)  # try to replicate NCL's
+    taper = split_hann_taper(segsize, time_taper)  # default 0.1 replicates NCL's
     x_wintap = x_win * taper  # would do XTAPER = (X - X.mean())*series_taper + X.mean()
     # But since we have removed the mean, taper going to 0 is equivalent to taper going to the mean.
     logging.debug(

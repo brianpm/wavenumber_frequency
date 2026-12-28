@@ -24,7 +24,15 @@ window = x.sel(lon=slice(60, 179))  # 120 degrees of longitude
 power = wf.spacetime_power(window, segsize=96, noverlap=60, spd=1, regional=True, lon_taper=1.0)
 ```
 
-`lon_taper` is the fraction of longitude points tapered with a split cosine bell; 1.0 is a full Hann window. Things to keep in mind:
+`lon_taper` is the fraction of longitude points tapered with a split cosine bell; 1.0 is a full Hann window. `time_taper` does the same for each time segment (the default, 0.1, follows NCL).
+
+Dias and Kiladis (2014, doi:10.1002/2014GL061476) taper with a Hann window in both time and longitude, using a 120-degree window and 44-day segments that overlap by 10 days:
+
+```python
+power = wf.spacetime_power(window, segsize=44, noverlap=10, spd=1, regional=True, lon_taper=1.0, time_taper=1.0)
+```
+
+They estimate the background separately for each longitude sector. Things to keep in mind:
 
 - The wavenumber resolution is 360 divided by the extent of the domain (3 for 120 degrees), so planetary-scale signals such as the MJO are not resolved.
 - Smoothing in wavenumber (`smooth_wavefreq`) acts on neighbouring points, which are now further apart in wavenumber, so fewer passes are appropriate when estimating a background.

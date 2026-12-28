@@ -9,7 +9,7 @@ import sys
 import numpy as np
 import xarray as xr
 
-from wavenumber_frequency_functions import spacetime_power
+from wavenumber_frequency_functions import spacetime_power, split_hann_taper
 
 logging.disable(logging.CRITICAL)
 
@@ -80,6 +80,15 @@ try:
 except ValueError:
     raised = True
 report("regional_uneven_lon", raised, "uneven longitudes raise ValueError")
+
+# 6. time_taper: 1.0 is a full Hann window; the default is unchanged; Dias & Kiladis (2014)
+#    settings (44-day segments overlapping by 10 days, Hann in time and longitude) run.
+x = wave(6, +1, WINDOW)
+dk = spacetime_power(x, segsize=44, noverlap=10, spd=1, lataggreg="mean", regional=True, lon_taper=1.0, time_taper=1.0)
+ok = (np.allclose(split_hann_taper(44, 1.0), np.hanning(44))
+      and spacetime_power(x, **KW).identical(spacetime_power(x, time_taper=0.1, **KW))
+      and peak(dk)[0] == 6.0 and abs(peak(dk)[1] - 0.125) <= 0.5 / 44)
+report("time_taper", ok, f"Hann/Hann 44-day spectrum peak={peak(dk)}")
 
 print(f"\n=== {'all passed' if FAIL == 0 else f'{FAIL} failed'} ===")
 sys.exit(FAIL != 0)
