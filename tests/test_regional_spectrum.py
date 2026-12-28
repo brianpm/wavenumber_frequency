@@ -5,10 +5,12 @@ period. Each check prints one ``PASS/FAIL`` line; exit status is nonzero if any 
 """
 import logging
 import sys
+from pathlib import Path
 
 import numpy as np
 import xarray as xr
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # the modules are in the repo root
 from wavenumber_frequency_functions import spacetime_power, split_hann_taper
 
 logging.disable(logging.CRITICAL)
