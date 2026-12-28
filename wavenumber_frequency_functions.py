@@ -71,7 +71,7 @@ def rmvAnnualCycle(data, spd, fCrit):
 
     data: xarray DataArray
     spd: sampling frequency in samples-per-day
-    fCrit: frequency threshold; remove frequencies < fCrit
+    fCrit: frequency threshold in cycles per day; remove frequencies < fCrit
 
     return: xarray DataArray, shape of data
 
@@ -89,7 +89,7 @@ def rmvAnnualCycle(data, spd, fCrit):
     # Method 1: Uses the complex FFT, returns the negative frequencies too, but they
     # should be redundant b/c they are conjugate of positive ones.
     cf = np.fft.fft(data.values, axis=time_ax)
-    freq = np.fft.fftfreq(ntim, spd)
+    freq = np.fft.fftfreq(ntim, 1 / spd)  # cycles per day
     cf[(freq != 0) & (np.abs(freq) < fCrit), ...] = 0.0  # keeps the mean
     z = np.fft.ifft(cf, n=ntim, axis=0)
     # Method 2: Uses the real FFT. In this case,
@@ -862,7 +862,7 @@ def spacetime_power(
     dosymmetries: if True, follow NCL convention of putting symmetric component in SH, antisymmetric in NH
                   If True, the function returns a DataArray with a `component` dimension.
 
-    rmvLowFrq: if True, remove frequencies < 1/segsize from data.
+    rmvLowFrq: if True, remove frequencies < 1/segsize (cycles per day; periods longer than one segment) from data.
 
     lataggreg: latitude aggregation, function to aggregate spectra at latitudes. NCL uses 'sum', but 'mean' is probably better.
 
@@ -954,7 +954,8 @@ def spacetime_power(
 
     # filter low-frequencies
     if rmvLowFrq:
-        data = rmvAnnualCycle(xdetr, spd, 1 / segsize)
+        # segsize is in time steps here, so this is 1 / (segment length in days)
+        data = rmvAnnualCycle(xdetr, spd, spd / segsize)
     # --> Tested and confirmed that this function gives same answer as NCL
     # testing: pass -- indistinguisable from file produced by NCL
     # data.name = "filtered"
