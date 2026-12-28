@@ -1222,35 +1222,6 @@ def genDispersionCurves(nWaveType=6, nPlanetaryWave=50, rlat=0, Ahe=[50, 25, 12]
     return Afreq, Apzwn
 
 
-def kf_filter(data):
-    """
-    Follows Wheeler-Kiladis and replicates NCL's kf_filter.
-    Uses the entire time instead of breaking into segments.
-
-    data: xr.DataArray
-        NCL VERSION USES ONLY (time, lon)
-        so we to that here, too
-
-    """
-    # "detrend" the data, including removing the mean (uses scipy.signal.detrend):
-    #  --> ncl version keeps the mean:
-    xmean = data.mean(dim="time")
-    time_axis_index = data.dims.index("time")
-    xdetr = xr.DataArray(
-        detrend(data.values, axis=time_axis_index, type="linear"),
-        dims=data.dims,
-        coords=data.coords,
-    )
-    # xdetr += xmean # put the mean back in (not included in NCL kf_filter)
-
-    # taper to the mean
-    xtapr = split_hann_taper(series_length, fraction)
-    xtapr = (xdetr - xdetr.mean(dim="time")) * xtapr + xdetr.mean(dim="time")
-
-    # fft
-    z = np.fft.fft2(xtapr)
-
-
 def get_params(lat, radius=6.37122e06, omega=7.292e-05):
     """Returns latitude in radians,
     the perimeter of the small-circle at latitude,
