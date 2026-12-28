@@ -15,5 +15,20 @@ The file `example_analysis_like_ncl.py` shows an example that tries to reproduce
 
 ![anti-symmetric](example_asymmetric_plot.png "Anti-Symmetric Component")
 
+### Regional spectra
+
+`spacetime_power` can also be given a limited range of longitudes. Set `regional=True` so that the wavenumber coordinate is reported as global zonal wavenumber, and use `lon_taper` to taper the ends of the domain, which is not periodic:
+
+```python
+window = x.sel(lon=slice(60, 179))  # 120 degrees of longitude
+power = wf.spacetime_power(window, segsize=96, noverlap=60, spd=1, regional=True, lon_taper=1.0)
+```
+
+`lon_taper` is the fraction of longitude points tapered with a split cosine bell; 1.0 is a full Hann window. Things to keep in mind:
+
+- The wavenumber resolution is 360 divided by the extent of the domain (3 for 120 degrees), so planetary-scale signals such as the MJO are not resolved.
+- Smoothing in wavenumber (`smooth_wavefreq`) acts on neighbouring points, which are now further apart in wavenumber, so fewer passes are appropriate when estimating a background.
+- Tapering lowers the total power.
+
 
 At this point, I believe this approach produces results that are _very_ similar to NCL. This has only been tested, however, using daily mean precipitation from climate model output and the twice-daily example data. Missing/invalid data may not be handled correctly. Other variables should be fine because I do not think there are any hard-coded values or assumptions about the physical units, but I haven't tested.

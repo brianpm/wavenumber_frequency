@@ -758,7 +758,9 @@ def resolveWavesHayashi(varfft: xr.DataArray, nDayWin: int, spd: int) -> xr.Data
         raise ValueError("STOP")
 
     nshape = list(dimvf)
-    nshape[k_dim_index] += 1
+    # wavenumbers -mlon//2 ... mlon//2: mlon+1 values if mlon is even (the Nyquist
+    # wavenumber appears at both ends), mlon values if it is odd (no Nyquist).
+    nshape[k_dim_index] = 2 * (mlon // 2) + 1
     nshape[f_dim_index] += 1
     logging.debug(f"[Hayashi] The nshape ends up being {nshape}")
     # this is a reordering, use Ellipsis to allow arbitrary number of dimensions,
@@ -794,7 +796,7 @@ def resolveWavesHayashi(varfft: xr.DataArray, nDayWin: int, spd: int) -> xr.Data
     )
     logging.debug(f"[Hayashi] put into DataArray")
     # add meta data for use upon return
-    wave = np.arange(-mlon // 2, (mlon // 2) + 1, 1, dtype=int)
+    wave = np.arange(-(mlon // 2), (mlon // 2) + 1, 1, dtype=int)
     freq = (
         np.linspace(-1 * nDayWin * spd / 2, nDayWin * spd / 2, (nDayWin * spd) + 1)
         / nDayWin
@@ -843,7 +845,9 @@ def spacetime_power(
     latitude_bounds=None,
     dosymmetries=False,
     rmvLowFrq=False,
-    lataggreg='sum'
+    lataggreg='sum',
+    regional=False,
+    lon_taper=None,
 ):
     """Perform space-time spectral decomposition and return power spectrum following Wheeler-Kiladis approach.
 
@@ -860,6 +864,17 @@ def spacetime_power(
     rmvLowFrq: if True, remove frequencies < 1/segsize from data.
 
     lataggreg: latitude aggregation, function to aggregate spectra at latitudes. NCL uses 'sum', but 'mean' is probably better.
+
+    regional: if True, data covers only part of a latitude circle (e.g. 120 degrees of longitude).
+              The FFT then resolves cycles per domain; the returned wavenumber coordinate is
+              converted to global zonal wavenumber by multiplying by 360/(nlon*dlon), so it is
+              spaced by 360/extent (3 for a 120-degree domain). Needs evenly spaced longitudes
+              in degrees. With the default (False) the data is taken to span the full circle.
+
+    lon_taper: fraction of the longitude points to taper toward zero with a split cosine bell,
+               half at each end (1.0 is a full Hann window). A regional domain is not periodic
+               in longitude, and tapering reduces the resulting leakage across wavenumbers.
+               Default (None) is no taper. Tapering lowers the total power.
 
     Method
     ------
@@ -885,6 +900,15 @@ def spacetime_power(
     # convert from days to time steps
     segsize = spd*segsize
     noverlap = spd*noverlap
+
+    if regional:
+        dlon = np.diff(data["lon"].values)
+        lon_extent = abs(dlon[0]) * data.sizes["lon"]
+        if not np.allclose(dlon, dlon[0]) or lon_extent > 360 * (1 + 1e-6):
+            raise ValueError(
+                "regional=True needs evenly spaced longitudes in degrees spanning at most 360; "
+                f"got spacing {dlon.min()} to {dlon.max()} and extent {lon_extent}"
+            )
 
     if latitude_bounds is not None:
         assert isinstance(latitude_bounds, tuple)
@@ -982,6 +1006,9 @@ def spacetime_power(
         f"[spacetime_power] x_wintap variance of segments: {np.var(x_wintap, axis=(1,2,3)).values}"
     )
 
+    if lon_taper:
+        x_wintap = x_wintap * xr.DataArray(split_hann_taper(lon_size, lon_taper), dims="lon")
+
     # Do the transform using 2D FFT
     # - normalize by dimension sizes
     z = np.fft.fft2(x_wintap, axes=(2, 3)) / (lon_size * segsize)
@@ -1057,6 +1084,9 @@ def spacetime_power(
     z_pee = resolveWavesHayashi(z, segsize // spd, spd)
     # z_pee is spectral power already.
     # z_pee is a DataArray w/ coordinate vars for wavenumber & frequency
+    if regional:
+        # cycles per domain -> cycles per latitude circle
+        z_pee = z_pee.assign_coords(wavenumber=z_pee["wavenumber"] * (360.0 / lon_extent))
 
     # average over all available segments and sum over latitude
     # OUTPUT DEPENDS ON SYMMETRIES
