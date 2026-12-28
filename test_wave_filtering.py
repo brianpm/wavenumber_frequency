@@ -18,6 +18,7 @@ from wave_filtering import (
     RIOS_BERRIOS_FILTERS,
     apply_mask_ifft,
     build_box_mask,
+    build_dispersion_mask,
     fft_spacetime,
     filter_wave,
     prepare_for_filter,
@@ -289,6 +290,30 @@ def check_mask_overlay_plot():
     report("mask_overlay_plot", True, f"saved 3 PNGs to {CHECKPOINT_DIR}")
 
 
+# ─── Check: dispersion masks select the right propagation direction ──────────
+def check_dispersion_mask_direction():
+    """East + west waves inside each he=8-90 m band: only the right one survives."""
+    nt, nx = 720, 144  # daily data
+    t = np.arange(nt)[:, None]
+    x = np.arange(nx)[None, :] * 2 * np.pi / nx
+    # wave_type: (zonal wavenumber, period [days], true propagation direction)
+    cases = {"kelvin": (5, 6.0, "east"), "er": (3, 30.0, "west"), "mrg": (3, 4.5, "west")}
+    for wt, (k, period, direction) in cases.items():
+        wave = {"east": 1.0 * np.cos(k * x - 2 * np.pi * t / period),
+                "west": 2.0 * np.cos(-k * x - 2 * np.pi * t / period)}
+        z = fft_spacetime(xr.DataArray(wave["east"] + wave["west"], dims=("time", "lon")), spd=1.0)
+        mask = build_dispersion_mask(z.wavenumber, z.frequency, wt)
+        try:
+            y = apply_mask_ifft(z, mask).values  # raises if the mask is not Hermitian
+        except AssertionError as e:
+            report(f"dispersion_mask_direction_{wt}", False, str(e))
+            continue
+        err = {d: float(np.abs(y - w).max()) for d, w in wave.items()}
+        report(f"dispersion_mask_direction_{wt}", err[direction] < 1e-6,
+               f"max|filtered - {direction}ward wave|={err[direction]:.2e} "
+               f"(vs other direction: {min(e for d, e in err.items() if d != direction):.2e})")
+
+
 def main():
     checks = [
         check_round_trip,
@@ -298,6 +323,7 @@ def main():
         check_band_bounds,
         check_cross_package,
         check_kelvin_phase_speed,
+        check_dispersion_mask_direction,
         check_mask_overlay_plot,
     ]
     print(f"=== wave_filtering correctness checks (input: {TEST_NC.name}) ===\n")

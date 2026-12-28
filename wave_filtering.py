@@ -321,6 +321,9 @@ def build_dispersion_mask(
     Not used for the Rios-Berrios 2022 reproduction; provided so callers can swap
     in a Wheeler-Kiladis filter (bounded by equivalent-depth dispersion curves) if
     they want tighter regions than the simple k-T box.
+
+    The returned mask is in the numpy.fft.fft2 layout of ``fft_spacetime`` (eastward
+    at sign(k)*sign(f) < 0) and is Hermitian, so it can go straight to ``apply_mask_ifft``.
     """
     from wavenumber_frequency_functions import (
         kelvin_wave_mask,
@@ -345,5 +348,9 @@ def build_dispersion_mask(
         raise ValueError(
             f"dispersion mask only supported for {list(builders)}; got {wave_type!r}"
         ) from e
-    m = builder(wn_da, freq_da).astype(np.float64)
-    return m.transpose("frequency", "wavenumber")
+    # The builders use the Hayashi/plotting convention (+k eastward for f > 0), the
+    # opposite of the numpy.fft.fft2 layout used here (module docstring), so evaluate
+    # them at -k. OR-ing with the (-k, -f) partner keeps the mask Hermitian; the ER
+    # builder only fills f > 0. Coordinates stay those of the inputs.
+    m = builder(-wn_da, freq_da) | builder(wn_da, -freq_da)
+    return m.astype(np.float64).transpose("frequency", "wavenumber")
