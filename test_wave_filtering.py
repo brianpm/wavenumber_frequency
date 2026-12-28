@@ -18,11 +18,14 @@ from wave_filtering import (
     RIOS_BERRIOS_FILTERS,
     apply_mask_ifft,
     build_box_mask,
+    build_dispersion_box_mask,
     build_dispersion_mask,
+    dispersion_freq_cpd,
     fft_spacetime,
     filter_wave,
     prepare_for_filter,
     trim_padding,
+    wave_variance_dispersion,
 )
 
 TEST_NC = HERE / "OLR.12hr_2yrs.wheeler.nc"
@@ -314,6 +317,86 @@ def check_dispersion_mask_direction():
                f"(vs other direction: {min(e for d, e in err.items() if d != direction):.2e})")
 
 
+# ─── Checks: dispersion-bounded boxes ────────────────────────────────────────
+def check_dispersion_curves():
+    """dispersion_freq_cpd vs numpy roots of each wave's shallow-water polynomial in omega."""
+    g, radius, omega = 9.80616, 6.37122e6, 7.292e-5
+    beta = 2 * omega / radius
+    worst = 0.0
+    for he in (8.0, 90.0):
+        c = np.sqrt(g * he)
+        for s in range(1, 15):
+            k = s / radius  # magnitude; the westward waves have zonal wavenumber -k
+            polys = {  # coefficients, highest power of omega first; the wave is the largest root
+                "kelvin": [1.0, -c * k],
+                "mrg": [1.0, c * k, -beta * c],
+                "wig_n1": [1.0, 0.0, -((c * k) ** 2 + 3 * beta * c), beta * k * c**2],
+            }
+            for wt, poly in polys.items():
+                ref = np.roots(poly).real.max() * 86400 / (2 * np.pi)
+                worst = max(worst, abs(float(dispersion_freq_cpd(s, he, wt)) / ref - 1))
+    report("dispersion_curves", worst < 1e-9, f"max_rel_err={worst:.2e} vs polynomial roots")
+
+
+# Synthetic waves for the two checks below: 6-hourly, 360 days, an integer number of
+# cycles so each wave sits on one FFT bin. wave_type: (k, cycles in record, direction).
+# The wig_n1 wave (k=2, 0.3389 cpd) lies above the exact he=8 m curve (0.336 cpd) but
+# below the approximation sqrt(3*beta*c + (c*k)^2) (0.341 cpd), so it also guards the
+# exact curve. No wave falls inside another wave type's box.
+_SYN = dict(nt=1440, nx=144, spd=4.0, ndays=360)
+_SYN_WAVES = {"kelvin": (5, 60, "east"), "advective": (15, 45, "west"),
+              "wig_n1": (2, 122, "west"), "mrg": (3, 80, "west")}
+
+
+def _syn_wave(k, ncyc, direction, t, x):
+    return np.cos((1 if direction == "east" else -1) * k * x - 2 * np.pi * ncyc * t / _SYN["ndays"])
+
+
+def check_dispersion_box_mask():
+    """East + west waves inside each dispersion band: only the right one survives."""
+    t = (np.arange(_SYN["nt"]) / _SYN["spd"])[:, None]
+    x = np.arange(_SYN["nx"])[None, :] * 2 * np.pi / _SYN["nx"]
+    for wt, (k, ncyc, direction) in _SYN_WAVES.items():
+        wave = {"east": 1.0 * _syn_wave(k, ncyc, "east", t, x),
+                "west": 2.0 * _syn_wave(k, ncyc, "west", t, x)}
+        z = fft_spacetime(xr.DataArray(wave["east"] + wave["west"], dims=("time", "lon")),
+                          spd=_SYN["spd"])
+        mask = build_dispersion_box_mask(z.wavenumber, z.frequency, wt)
+        err = float(np.abs(apply_mask_ifft(z, mask).values - wave[direction]).max())
+        report(f"dispersion_box_mask_{wt}", err < 1e-6,
+               f"max|filtered - {direction}ward wave|={err:.2e}")
+    # The Kelvin and MRG bands must match the separately coded build_dispersion_mask.
+    ndiff = sum(int((build_dispersion_box_mask(z.wavenumber, z.frequency, wt).values
+                     != build_dispersion_mask(z.wavenumber, z.frequency, wt).values).sum())
+                for wt in ("kelvin", "mrg"))
+    report("dispersion_box_mask_vs_dispersion_mask", ndiff == 0, f"differing points={ndiff}")
+
+
+def check_wave_variance_dispersion():
+    """Symmetric Kelvin/advective/WIG waves + an antisymmetric MRG wave: variances recovered."""
+    t = (np.arange(_SYN["nt"]) / _SYN["spd"])[:, None, None]
+    x = (np.arange(_SYN["nx"]) * 2 * np.pi / _SYN["nx"])[None, None, :]
+    lat = np.arange(-15.0, 15.1, 2.5)
+    amp = {"kelvin": 3.0, "advective": 1.5, "wig_n1": 1.0, "mrg": 2.0}
+    field = sum(amp[wt] * _syn_wave(*spec, t, x)
+                * (np.sign(lat) if wt == "mrg" else np.ones_like(lat))[None, :, None]
+                for wt, spec in _SYN_WAVES.items())
+    da = xr.DataArray(field, dims=("time", "lat", "lon"),
+                      coords={"time": t.ravel(), "lat": lat, "lon": np.degrees(x.ravel())})
+    expect = {wt: a**2 / 2 for wt, a in amp.items()}
+    expect["total"] = sum(v for wt, v in expect.items() if wt != "mrg")  # lat mean cancels MRG
+    out = wave_variance_dispersion(da, spd=_SYN["spd"], pad_zeros=0)
+    err = max(abs(out[name] - v) for name, v in expect.items())
+    report("wave_variance_dispersion", err < 1e-9,
+           "max_abs_err={:.2e}; ".format(err) + " ".join(f"{n}={out[n]:.3f}" for n in expect))
+    try:
+        wave_variance_dispersion(da.isel(lat=slice(None, None, -1)), spd=_SYN["spd"], pad_zeros=0)
+        raised = False
+    except ValueError:
+        raised = True
+    report("wave_variance_dispersion_lat_guard", raised, "descending latitudes raise ValueError")
+
+
 def main():
     checks = [
         check_round_trip,
@@ -324,6 +407,9 @@ def main():
         check_cross_package,
         check_kelvin_phase_speed,
         check_dispersion_mask_direction,
+        check_dispersion_curves,
+        check_dispersion_box_mask,
+        check_wave_variance_dispersion,
         check_mask_overlay_plot,
     ]
     print(f"=== wave_filtering correctness checks (input: {TEST_NC.name}) ===\n")
