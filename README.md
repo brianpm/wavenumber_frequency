@@ -17,3 +17,54 @@ The file `example_analysis_like_ncl.py` shows an example that tries to reproduce
 
 
 At this point, I believe this approach produces results that are _very_ similar to NCL. This has only been tested, however, using daily mean precipitation from climate model output and the twice-daily example data. Missing/invalid data may not be handled correctly. Other variables should be fine because I do not think there are any hard-coded values or assumptions about the physical units, but I haven't tested.
+
+## Wave filtering
+
+The file `wave_filtering.py` filters a field to one wave type and returns it in physical space, as in Figure 7 of Wheeler & Kiladis (1999): Fourier transform in time and longitude, zero everything outside the wave's region of the wavenumber-frequency spectrum, and transform back.
+
+The quickest route is `filter_wave`, which averages over a latitude band and applies a box in wavenumber and period:
+
+```python
+import xarray as xr
+import wave_filtering as wf
+
+# the time coordinate must be numeric (here: days), so do not decode it
+olr = xr.open_dataset("OLR.12hr_2yrs.wheeler.nc", decode_times=False)["olr"]
+
+kelvin = wf.filter_wave(olr, "kelvin", spd=2, lat_bounds=(-10, 10))  # (time, lon)
+```
+
+The named boxes are those of Rios-Berrios et al. (2022): `kelvin`, `advective`, `wig_n1` and `mrg` (see `RIOS_BERRIOS_FILTERS`). Any other box can be passed with `filter_spec`, for example an MJO band:
+
+```python
+mjo = wf.filter_wave(olr, "mjo", spd=2, lat_bounds=(-10, 10),
+                     filter_spec=dict(k_range=(1, 5), period_range=(30, 96), direction="eastward"))
+```
+
+To keep latitude, or to use a mask bounded by dispersion curves instead of a box, use the pieces that `filter_wave` is built from:
+
+```python
+x = olr.sel(lat=slice(-30, 30)).transpose("time", "lat", "lon")
+padded, ntime = wf.prepare_for_filter(x, pad_zeros=700)   # remove the time mean, zero-pad in time
+z = wf.fft_spacetime(padded, spd=2)                        # complex spectrum (frequency, lat, wavenumber)
+mask = wf.build_dispersion_mask(z.wavenumber, z.frequency, "kelvin")
+kelvin_3d = wf.trim_padding(wf.apply_mask_ifft(z, mask), ntime, x.time, x.lon)  # (time, lat, lon)
+```
+
+The file `example_wave_filtering.py` runs both on the included OLR data:
+
+![wave filtering](example_wave_filtering_plot.png "Kelvin-filtered OLR")
+
+The masks available are:
+
+| Function | Region kept | Wave types |
+|---|---|---|
+| `build_box_mask` | box in wavenumber and period | any (`RIOS_BERRIOS_FILTERS` or your own bounds) |
+| `build_dispersion_mask` | Wheeler-Kiladis region between the 8 m and 90 m equivalent-depth curves | `kelvin`, `er`, `mrg` |
+| `build_dispersion_box_mask` | box intersected with the band between two equivalent-depth curves | `kelvin`, `wig_n1`, `mrg` (`advective` keeps its box) |
+
+`wave_variance` and `wave_variance_dispersion` return the variance in each band directly.
+
+A note on signs: the spectrum from `fft_spacetime` is raw `numpy.fft.fft2` output, where an eastward wave sits at `sign(k) * sign(f) < 0`. That is the opposite of the plotting convention used by `spacetime_power` (positive wavenumber is eastward). All the masks above are already in the `fft_spacetime` layout. If you build your own mask from the plotting convention, flip the sign of the wavenumber first.
+
+`test_wave_filtering.py` checks the filters against synthetic waves and the included OLR data (`python test_wave_filtering.py`). One of its checks compares against the `tropical_diagnostics` package and fails if that package is not installed.
