@@ -5,7 +5,8 @@ Reproduces the filter used in Rios-Berrios et al. (2022, JAMES 14, e2021MS002902
 (wavenumber, period) → inverse 2D FFT → trim padding. Rios-Berrios use simple
 boxes in k-f space (no dispersion-curve bounds); a separate ``build_dispersion_mask``
 helper wraps the existing Wheeler-Kiladis dispersion masks for users who want
-tighter regions.
+tighter regions, and ``build_dispersion_box_mask`` / ``wave_variance_dispersion``
+intersect the boxes with equivalent-depth dispersion bands.
 
 Sign convention (with numpy.fft.fft2 on axes (time, lon) of a real field):
   eastward wave exp(i(k*x - omega*t)) lives at (f<0, k>0) and its conjugate (f>0, k<0)
@@ -354,3 +355,90 @@ def build_dispersion_mask(
     # builder only fills f > 0. Coordinates stay those of the inputs.
     m = builder(-wn_da, freq_da) | builder(wn_da, -freq_da)
     return m.astype(np.float64).transpose("frequency", "wavenumber")
+
+
+# ─── Dispersion-bounded boxes ──────────────────────────────────────────────────
+# A k-T box applied to a meridional-mean field admits background power away from the
+# wave's dispersion curve, and a mean over latitudes symmetric about the equator
+# cancels antisymmetric modes such as the MRG wave. The functions below bound the
+# Kelvin, WIG n=1 and MRG boxes by two equivalent-depth dispersion curves and filter
+# MRG from the antisymmetric projection 0.5*(northern mean - southern mean).
+# The advective band has no shallow-water curve and keeps its box.
+
+_G, _R, _OMEGA = 9.80616, 6.37122e6, 7.292e-5
+_BETA = 2 * _OMEGA / _R
+EQUIV_DEPTH = (8.0, 90.0)  # m, Wheeler & Kiladis (1999)
+
+
+def dispersion_freq_cpd(s, he, wave_type):
+    """Dispersion-curve frequency (cycles/day, >0) at zonal wavenumber magnitude ``s``.
+
+    Equatorial shallow-water curves for equivalent depth ``he`` (m); ``wave_type`` is
+    'kelvin', 'wig_n1' or 'mrg'.
+    """
+    c = np.sqrt(_G * he)
+    k = np.asarray(s, dtype=float) / _R
+    if wave_type == "kelvin":       # eastward
+        w = c * k
+    elif wave_type == "wig_n1":     # westward inertio-gravity, n=1
+        # Exact n=1 relation w^2/c^2 - k^2 - beta*k/w = 3*beta/c with k -> -|k| is the
+        # cubic w^3 - p*w + q = 0. Its three real roots are WIG > ER > 0 > -EIG; this is
+        # the largest (trigonometric solution). Dropping q gives the common approximation
+        # w = sqrt(p), which is 1-8% too high for he = 8-90 m.
+        p = (c * k) ** 2 + 3 * _BETA * c
+        q = _BETA * k * c ** 2
+        w = 2 * np.sqrt(p / 3) * np.cos(np.arccos(-1.5 * q / p * np.sqrt(3 / p)) / 3)
+    elif wave_type == "mrg":        # westward branch of n=0
+        w = c * (-k / 2 + np.sqrt(k ** 2 / 4 + _BETA / c))
+    else:
+        raise ValueError(f"no dispersion curve for {wave_type!r}")
+    return w * 86400 / (2 * np.pi)
+
+
+def build_dispersion_box_mask(wavenumber, frequency, wave_type, he=EQUIV_DEPTH):
+    """Rios-Berrios box for ``wave_type`` intersected with the he-bounded dispersion band.
+
+    Same (frequency, wavenumber) fft2 sign convention as build_box_mask; 'advective'
+    returns the plain box.
+    """
+    spec = RIOS_BERRIOS_FILTERS[wave_type]
+    box = build_box_mask(wavenumber, frequency, spec["k_range"], spec["period_range"],
+                         spec["direction"])
+    if wave_type == "advective":
+        return box
+    K, F = np.meshgrid(np.abs(np.asarray(wavenumber)), np.abs(np.asarray(frequency)))
+    f1, f2 = (dispersion_freq_cpd(K, h, wave_type) for h in he)
+    band = (F >= np.minimum(f1, f2)) & (F <= np.maximum(f1, f2))
+    out = box * band
+    out.attrs.update(equivalent_depth_m=list(he))
+    return out
+
+
+def wave_variance_dispersion(data, spd, pad_zeros=700, lat_bounds=(-10, 10),
+                             wave_types=("kelvin", "advective", "wig_n1", "mrg")):
+    """Dispersion-bounded wave variances of a (time, lat, lon) field.
+
+    Returns dict: total (variance of the lat_bounds mean), and per wave type the variance
+    of the filtered field (MRG from the antisymmetric projection, all others from the mean).
+    Latitudes must be ascending and, within lat_bounds, symmetric about the equator.
+    """
+    d = data.sel(lat=slice(*lat_bounds)).astype("float64")
+    lat = d.lat.values
+    if not (lat > 0).any() or not np.allclose(lat, -lat[::-1]):
+        raise ValueError(
+            f"latitudes within {lat_bounds} must be ascending, symmetric about the "
+            f"equator and cover both hemispheres; got {lat}"
+        )
+    sym = d.mean("lat")
+    anti = 0.5 * (d.sel(lat=lat[lat > 0]).mean("lat") - d.sel(lat=lat[lat < 0]).mean("lat"))
+    out = {"total": float(((sym - sym.mean("time")) ** 2).mean())}
+    ffts = {}
+    for name, fld in (("sym", sym), ("anti", anti)):
+        padded, n_orig = prepare_for_filter(fld.transpose("time", "lon"), pad_zeros=pad_zeros)
+        ffts[name] = (fft_spacetime(padded, spd), n_orig)
+    for wt in wave_types:
+        z, n_orig = ffts["anti" if wt == "mrg" else "sym"]
+        mask = build_dispersion_box_mask(z.wavenumber.values, z.frequency.values, wt)
+        y = apply_mask_ifft(z, mask).isel(time=slice(0, n_orig))
+        out[wt] = float((y ** 2).mean())
+    return out
