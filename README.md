@@ -29,7 +29,7 @@ This makes the two modules importable from anywhere (`import wavenumber_frequenc
 
 ## Spectra
 
-The file `wavenumber_frequency_functions.py` contains all the functions needed to produce "wheeler-kiladis diagrams." There are lots of notes included, including some directly copied from NCL's source code.
+The file `wavenumber_frequency_functions.py` contains all the functions needed to produce "wheeler-kiladis diagrams." There are lots of notes included, including some directly copied from NCL's source code. Every function has a docstring with its arguments, what it returns and its conventions; see for example `help(wf.spacetime_power)`.
 
 A Wheeler-Kiladis diagram takes three steps: compute the raw power, estimate a smooth background from it, and divide one by the other.
 

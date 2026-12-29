@@ -100,6 +100,16 @@ ok = (odd.sizes["frequency"] == 95 and int(peak.wavenumber[0]) == 3
 report("odd_segment_length", ok,
        f"{odd.sizes['frequency']} frequencies, peak k={int(peak.wavenumber[0])}, f={float(peak.frequency[0]):.4f}")
 
+# --- normalization: with odd sizes (no repeated Nyquist values) the power sums to the
+#     mean square of the detrended, tapered segments, summed over latitude (Parseval)
+from scipy.signal import detrend
+odd_field = data.isel(lon=slice(0, 71), time=slice(0, 385))
+total = float(wf.spacetime_power(odd_field, segsize=95, noverlap=60, time_taper=0.3).sum())
+taper = wf.split_hann_taper(95, 0.3)[:, None, None]
+segments = [detrend(odd_field.values[i:i + 95], axis=0) * taper for i in range(0, 385 - 95 + 1, 35)]
+expect = float(np.mean([(seg ** 2).mean(axis=(0, 2)).sum() for seg in segments]))
+report("power_sums_to_mean_square", np.isclose(total, expect, rtol=1e-10), f"{total:.6f} vs {expect:.6f} from {len(segments)} segments")
+
 # --- tapers
 ok = all(np.allclose(wf.split_hann_taper(n, f), wf.split_hann_taper(n, f)[::-1])
          for n in (95, 96) for f in (0.0, 0.02, 0.1, 0.5, 1.0))
