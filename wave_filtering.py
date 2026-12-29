@@ -1,17 +1,42 @@
-"""Wave-filtering pipeline: mask (k, f) spectrum, inverse-FFT to space-time.
+"""Filter a field to one equatorial wave type, in wavenumber-frequency space.
 
-Reproduces the filter used in Rios-Berrios et al. (2022, JAMES 14, e2021MS002902,
-§2.2.2): meridional average → zero-pad in time → 2D FFT → zero outside a box in
-(wavenumber, period) → inverse 2D FFT → trim padding. Rios-Berrios use simple
-boxes in k-f space (no dispersion-curve bounds); a separate ``build_dispersion_mask``
-helper wraps the existing Wheeler-Kiladis dispersion masks for users who want
-tighter regions, and ``build_dispersion_box_mask`` / ``wave_variance_dispersion``
-intersect the boxes with equivalent-depth dispersion bands.
+The filter transforms the data in time and longitude, sets the spectrum to
+zero outside the region of a wave, and transforms back:
 
-Sign convention (with numpy.fft.fft2 on axes (time, lon) of a real field):
-  eastward wave exp(i(k*x - omega*t)) lives at (f<0, k>0) and its conjugate (f>0, k<0)
-  westward wave exp(i(k*x + omega*t)) lives at (f>0, k>0) and its conjugate (f<0, k<0)
-i.e. sign(k) * sign(f) < 0 → eastward,  sign(k) * sign(f) > 0 → westward.
+1. `prepare_for_filter`: remove the time mean and pad with zeros in time
+2. `fft_spacetime`: 2-D Fourier transform
+3. `build_box_mask`, `build_dispersion_mask` or
+   `build_dispersion_box_mask`: the region of the spectrum to keep
+4. `apply_mask_ifft`: apply the mask and transform back
+5. `trim_padding`: remove the padding
+
+`filter_wave` does all of this for a box in wavenumber and period, after
+averaging over latitude. `wave_variance` and `wave_variance_dispersion`
+return the variance of the filtered fields.
+
+The method and the boxes in `RIOS_BERRIOS_FILTERS` are those of Rios-Berrios
+et al. (2022, JAMES 14, e2021MS002902, section 2.2.2), who use boxes that
+are not bounded by dispersion curves. `build_dispersion_mask` gives the
+regions of Wheeler and Kiladis (1999) between two dispersion curves, and
+`build_dispersion_box_mask` the part of a box between two such curves.
+
+Sign convention
+---------------
+The spectrum from `fft_spacetime` is the output of ``numpy.fft.fft2`` over
+time and longitude of a real field, in which
+
+- an eastward wave, exp(i(kx - wt)), is at negative frequency and positive
+  wavenumber, and at its conjugate (positive frequency, negative wavenumber);
+- a westward wave, exp(i(kx + wt)), is at positive frequency and positive
+  wavenumber, and at its conjugate.
+
+So a wave is eastward where ``sign(k) * sign(f) < 0`` and westward where
+``sign(k) * sign(f) > 0``. This is the opposite of the convention of
+``wavenumber_frequency_functions.spacetime_power``. All masks made by this
+module use the convention of `fft_spacetime`.
+
+A mask must be Hermitian for the filtered field to be real: it must have
+the same value at (k, f) and at (-k, -f).
 """
 from __future__ import annotations
 
@@ -21,8 +46,9 @@ import numpy as np
 import xarray as xr
 from scipy.signal import detrend as _detrend
 
+import wavenumber_frequency_functions as _wkf
 
-# Rios-Berrios et al. 2022 §2.2.2 — exact filter boxes
+
 RIOS_BERRIOS_FILTERS: Mapping[str, Mapping] = {
     "kelvin":    dict(k_range=(1, 14),  period_range=(2.5, 20.0), direction="eastward"),
     "advective": dict(k_range=(4, 28),  period_range=(2.5, 20.0), direction="westward"),
@@ -31,10 +57,43 @@ RIOS_BERRIOS_FILTERS: Mapping[str, Mapping] = {
     # Overlaps advective (k=4-10, T=3-9.6 d) intentionally — consistent with existing filter design.
     "mrg":       dict(k_range=(1, 10),  period_range=(3.0, 9.6),  direction="westward"),
 }
+"""The filter boxes of Rios-Berrios et al. (2022, section 2.2.2), by wave type.
+
+Each is a set of arguments for `build_box_mask`: the range of zonal
+wavenumber, the range of period in days, and the propagation direction.
+The 'mrg' box is not from that paper; it is the westward n = 0 branch for
+equivalent depths of 8 to 90 m, after Wheeler and Kiladis (1999) and
+Kiladis et al. (2009).
+"""
 
 
-def _axis_index(da: xr.DataArray, name: str) -> int:
-    return da.dims.index(name)
+def _select_lats(data: xr.DataArray, lat_bounds) -> xr.DataArray:
+    """Select latitudes, ordered south to north.
+
+    Parameters
+    ----------
+    data : xarray.DataArray
+        Data with a ``lat`` dimension, in either order.
+    lat_bounds : pair of float or None
+        Southern and northern limit, inclusive. None selects all latitudes.
+
+    Returns
+    -------
+    xarray.DataArray
+        `data` at the selected latitudes, ordered south to north.
+
+    Raises
+    ------
+    ValueError
+        If no latitude is within `lat_bounds`.
+    """
+    data = data.sortby("lat")
+    if lat_bounds is not None:
+        lo, hi = sorted(lat_bounds)
+        data = data.sel(lat=slice(lo, hi))
+    if data.sizes["lat"] == 0:
+        raise ValueError(f"no latitudes within lat_bounds={lat_bounds}")
+    return data
 
 
 def prepare_for_filter(
@@ -43,17 +102,50 @@ def prepare_for_filter(
     detrend: bool = False,
     remove_mean: bool = True,
 ) -> tuple[xr.DataArray, int]:
-    """Remove mean, optionally detrend, and zero-pad the time axis.
+    """Remove the time mean and pad the data with zeros in time.
 
-    Returns (padded_array, original_time_length). The padding is appended at the
-    end of the time axis, matching Wheeler & Weickmann (2001) / Rios-Berrios (2022).
+    Parameters
+    ----------
+    data : xarray.DataArray
+        Data with a ``time`` dimension, evenly sampled in time and without
+        missing values. The time coordinate can be of any type.
+    pad_zeros : int, default 700
+        Number of zeros (time steps, not days) to append to the end of the
+        time dimension.
+    detrend : bool, default False
+        If True, remove the linear trend in time. This also removes the mean.
+    remove_mean : bool, default True
+        If True, remove the time mean.
+
+    Returns
+    -------
+    padded : xarray.DataArray
+        The padded data, as 64-bit floats, with the dimensions, name and
+        attributes of `data`. Its time coordinate is the integers from 0;
+        `trim_padding` puts the original one back.
+    n_time : int
+        Number of time steps of `data`, before padding.
+
+    Raises
+    ------
+    ValueError
+        If `data` has no ``time`` dimension, or has missing values.
+
+    Notes
+    -----
+    The zeros are appended after the data, as in Wheeler and Weickmann (2001)
+    and Rios-Berrios et al. (2022). Padding raises the frequency resolution of
+    the transform, so that the edges of a filter band fall closer to the
+    periods asked for.
     """
     if "time" not in data.dims:
         raise ValueError(f"input must have a 'time' dim; got {data.dims}")
 
-    time_axis = _axis_index(data, "time")
+    time_axis = data.dims.index("time")
     n_time = data.sizes["time"]
     arr = data.values.astype(np.float64, copy=True)
+    if np.isnan(arr).any():
+        raise ValueError("input has missing values; fill or interpolate them first")
 
     if detrend:
         arr = _detrend(arr, axis=time_axis, type="linear")
@@ -66,30 +158,64 @@ def prepare_for_filter(
         pad = np.zeros(pad_shape, dtype=arr.dtype)
         arr = np.concatenate([arr, pad], axis=time_axis)
 
-    # Rebuild an xarray with a synthetic padded time coord (monotonic, keeps dt).
-    if n_time >= 2:
-        dt = float(data.time.values[1] - data.time.values[0])
-    else:
-        dt = 1.0
-    new_time = np.arange(n_time + pad_zeros, dtype=np.float64) * dt + float(data.time.values[0])
+    # The padded series gets an integer time index, so the time coordinate of the
+    # input can be of any type; trim_padding puts the original coordinate back.
     coords = {d: data.coords[d] for d in data.dims if d != "time"}
-    coords["time"] = new_time
+    coords["time"] = np.arange(n_time + pad_zeros)
     padded = xr.DataArray(arr, dims=data.dims, coords=coords, name=data.name)
     padded.attrs.update(data.attrs)
     return padded, n_time
 
 
 def fft_spacetime(data_padded: xr.DataArray, spd: float) -> xr.DataArray:
-    """2D complex FFT over (time, lon); return complex DataArray with k, f coords.
+    """Fourier transform a field in time and longitude.
 
-    Wavenumber is integer zonal wavenumber (fftfreq * nlon).
-    Frequency is cycles-per-day (fftfreq with d = 1/spd).
+    Parameters
+    ----------
+    data_padded : xarray.DataArray
+        Data with ``time`` and ``lon`` dimensions, usually from
+        `prepare_for_filter`. Any other dimension, such as ``lat``, is kept.
+    spd : float
+        Sampling rate, in samples per day.
+
+    Returns
+    -------
+    xarray.DataArray
+        The complex spectrum, with ``time`` replaced by ``frequency`` and
+        ``lon`` by ``wavenumber``, in the same positions.
+
+        ``frequency`` is in cycles per day and ``wavenumber`` is the
+        planetary wavenumber, in cycles per 360 degrees of longitude. Both
+        are in the order of ``numpy.fft.fftfreq``.
+
+    Raises
+    ------
+    ValueError
+        If `data_padded` lacks a ``time`` or a ``lon`` dimension, or if its
+        longitudes span more than 360 degrees.
+
+    Notes
+    -----
+    The spectrum is the output of ``numpy.fft.fft2``, without normalization.
+    In it, eastward waves have wavenumber and frequency of opposite signs; see
+    the module documentation.
+
+    The extent of the data in longitude is the number of longitudes times
+    their spacing, taken from the ``lon`` coordinate, which must be in
+    degrees and evenly spaced. For data on the full circle the wavenumbers
+    are the integers. For data on part of it they are multiples of
+    360 / extent: 0, 2, 4, ... for 180 degrees of longitude. Without a
+    ``lon`` coordinate the data is taken to span the full circle.
+
+    The transform treats the data as periodic in longitude. Regional data
+    is not, so a field filtered from it is unreliable near its eastern and
+    western edges.
     """
     for d in ("time", "lon"):
         if d not in data_padded.dims:
             raise ValueError(f"input must have '{d}' dim; got {data_padded.dims}")
-    t_ax = _axis_index(data_padded, "time")
-    x_ax = _axis_index(data_padded, "lon")
+    t_ax = data_padded.dims.index("time")
+    x_ax = data_padded.dims.index("lon")
 
     nt = data_padded.sizes["time"]
     nx = data_padded.sizes["lon"]
@@ -97,21 +223,26 @@ def fft_spacetime(data_padded: xr.DataArray, spd: float) -> xr.DataArray:
     z = np.fft.fft2(data_padded.values, axes=(t_ax, x_ax))
 
     freq = np.fft.fftfreq(nt, d=1.0 / spd)          # cycles per day
-    wavenumber = np.fft.fftfreq(nx, d=1.0 / nx)     # integer wavenumbers
+    wavenumber = np.fft.fftfreq(nx, d=1.0 / nx)     # cycles across the data
     wavenumber = np.rint(wavenumber).astype(np.int64)
+    if "lon" in data_padded.coords and nx > 1:
+        # median: one jump in the coordinate (e.g. 357.5 to 0) does not matter.
+        # Rounded so that single-precision longitudes still give integers.
+        dlon = abs(float(np.median(np.diff(data_padded["lon"].values))))
+        extent = round(nx * dlon, 3)
+        if extent > 360:
+            raise ValueError(
+                f"longitudes span {extent} degrees, more than a full circle; "
+                "remove any repeated (cyclic) longitude"
+            )
+        if extent != 360:
+            wavenumber = wavenumber * (360.0 / extent)
 
     # Replace time/lon coords with frequency/wavenumber
-    new_dims = tuple(("frequency" if d == "time" else "wavenumber" if d == "lon" else d)
-                     for d in data_padded.dims)
-    new_coords = {}
-    for d, nd in zip(data_padded.dims, new_dims):
-        if d == "time":
-            new_coords["frequency"] = freq
-        elif d == "lon":
-            new_coords["wavenumber"] = wavenumber
-        else:
-            new_coords[d] = data_padded.coords[d]
-    return xr.DataArray(z, dims=new_dims, coords=new_coords)
+    rename = {"time": "frequency", "lon": "wavenumber"}
+    new_coords = {d: data_padded.coords[d] for d in data_padded.dims if d not in rename}
+    new_coords.update(frequency=freq, wavenumber=wavenumber)
+    return xr.DataArray(z, dims=[rename.get(d, d) for d in data_padded.dims], coords=new_coords)
 
 
 def build_box_mask(
@@ -121,15 +252,44 @@ def build_box_mask(
     period_range: tuple[float, float],
     direction: str,
 ) -> xr.DataArray:
-    """Binary mask over (frequency, wavenumber) for a simple k-T box.
+    """Mask of a box in wavenumber and period.
 
-    k_range     (k_min, k_max)     magnitudes of integer zonal wavenumber.
-    period_range (T_min, T_max)    days; frequency bounds are 1/T_max and 1/T_min.
-    direction   'eastward' → sign(k)*sign(f) < 0
-                'westward' → sign(k)*sign(f) > 0
-                'both'     → symmetric (useful as a sanity switch)
+    Parameters
+    ----------
+    wavenumber : array-like
+        Wavenumbers of the spectrum, such as ``z.wavenumber`` for a spectrum
+        ``z`` from `fft_spacetime`.
+    frequency : array-like
+        Frequencies of the spectrum, in cycles per day, such as ``z.frequency``.
+    k_range : pair of float
+        Smallest and largest zonal wavenumber of the box, as magnitudes,
+        inclusive.
+    period_range : pair of float
+        Shortest and longest period of the box, in days, inclusive.
+    direction : {'eastward', 'westward', 'both'}
+        Propagation direction to keep.
 
-    The f=0 row and k=0 column are excluded (no stationary modes).
+    Returns
+    -------
+    xarray.DataArray
+        1.0 inside the box and 0.0 outside, with dimensions
+        (``frequency``, ``wavenumber``). The attributes record `k_range`,
+        `period_range` and `direction`.
+
+    Raises
+    ------
+    ValueError
+        If `direction` is not one of the three values.
+
+    Notes
+    -----
+    The mask is in the layout of `fft_spacetime`, where eastward waves have
+    wavenumber and frequency of opposite signs, and it is Hermitian.
+
+    The zero frequency and the zero wavenumber are never in the box. Nor, for
+    'eastward' and 'westward', is a Nyquist frequency or wavenumber, which is
+    present when the number of time steps or longitudes is even: a wave there
+    has no direction.
     """
     k = np.asarray(wavenumber)
     f = np.asarray(frequency)
@@ -153,6 +313,11 @@ def build_box_mask(
         dir_mask = np.ones_like(K, dtype=bool)
     else:
         raise ValueError(f"direction must be eastward/westward/both; got {direction!r}")
+    if direction != "both":
+        # An axis of even length has a Nyquist frequency (or wavenumber) of one sign
+        # only. A wave there has no direction, and selecting it for one sign of k
+        # would make the mask non-Hermitian, so leave it out.
+        dir_mask = dir_mask & np.isin(-F, f) & np.isin(-K, k)
 
     mask = (in_k & in_f & nonzero & dir_mask).astype(np.float64)
     return xr.DataArray(
@@ -168,38 +333,59 @@ def apply_mask_ifft(
     mask: xr.DataArray,
     imag_tol: float = 1e-8,
 ) -> xr.DataArray:
-    """Multiply by mask, inverse-FFT to (time, lon), return the real part.
+    """Apply a mask to a spectrum and transform back to time and longitude.
 
-    Raises if the recovered imaginary part is larger than ``imag_tol`` relative to
-    the real-part range — that signals a non-Hermitian mask and a buggy filter.
+    Parameters
+    ----------
+    fft_data : xarray.DataArray
+        Complex spectrum from `fft_spacetime`.
+    mask : xarray.DataArray
+        Mask with ``frequency`` and ``wavenumber`` dimensions, on exactly the
+        frequencies and wavenumbers of `fft_data`. It is broadcast over any
+        other dimension of `fft_data`, such as ``lat``.
+    imag_tol : float, default 1e-8
+        Largest imaginary part allowed in the result, as a fraction of the
+        range of the real part.
+
+    Returns
+    -------
+    xarray.DataArray
+        The filtered field (real), with ``frequency`` replaced by ``time`` and
+        ``wavenumber`` by ``lon``. The ``time`` and ``lon`` coordinates are
+        integers from 0; `trim_padding` puts the original ones back.
+
+    Raises
+    ------
+    ValueError
+        If the mask is not on the frequencies and wavenumbers of `fft_data`,
+        or if the result has an imaginary part larger than `imag_tol` allows,
+        which means that the mask is not Hermitian.
     """
-    t_ax = _axis_index(fft_data, "frequency")
-    x_ax = _axis_index(fft_data, "wavenumber")
+    t_ax = fft_data.dims.index("frequency")
+    x_ax = fft_data.dims.index("wavenumber")
 
     # Broadcast mask onto fft_data (adds any extra dims like 'lat' automatically).
-    masked = fft_data * mask
+    # The mask must be on the wavenumbers and frequencies of fft_data exactly.
+    with xr.set_options(arithmetic_join="exact"):
+        masked = fft_data * mask
     y = np.fft.ifft2(masked.values, axes=(t_ax, x_ax))
 
     real_range = np.ptp(y.real)
     imag_amp = float(np.max(np.abs(y.imag)))
-    if real_range > 0 and imag_amp > imag_tol * real_range:
-        raise AssertionError(
+    # Amplitude of the largest harmonic of the input: a floor for the comparison, so
+    # that a band holding nothing but roundoff is not reported as a bad mask.
+    floor = np.abs(fft_data.values).max() / (fft_data.sizes["frequency"] * fft_data.sizes["wavenumber"])
+    if imag_amp > imag_tol * max(real_range, floor):
+        raise ValueError(
             f"inverse FFT imaginary residual too large: {imag_amp:.3e} "
             f"(real range {real_range:.3e}) — mask likely not Hermitian symmetric"
         )
 
-    new_dims = tuple(("time" if d == "frequency" else "lon" if d == "wavenumber" else d)
-                     for d in fft_data.dims)
-    # Caller restores the time coord via trim_padding; here we use integer indices.
-    coords = {}
-    for d, nd in zip(fft_data.dims, new_dims):
-        if d == "frequency":
-            coords["time"] = np.arange(fft_data.sizes["frequency"])
-        elif d == "wavenumber":
-            coords["lon"] = np.arange(fft_data.sizes["wavenumber"])
-        else:
-            coords[d] = fft_data.coords[d]
-    return xr.DataArray(y.real, dims=new_dims, coords=coords)
+    # Caller restores the time and lon coords via trim_padding; here they are integer indices.
+    rename = {"frequency": "time", "wavenumber": "lon"}
+    coords = {d: fft_data.coords[d] for d in fft_data.dims if d not in rename}
+    coords.update(time=np.arange(fft_data.sizes["frequency"]), lon=np.arange(fft_data.sizes["wavenumber"]))
+    return xr.DataArray(y.real, dims=[rename.get(d, d) for d in fft_data.dims], coords=coords)
 
 
 def trim_padding(
@@ -208,37 +394,121 @@ def trim_padding(
     reference_time: xr.DataArray,
     reference_lon: xr.DataArray,
 ) -> xr.DataArray:
-    """Drop trailing padding and restore the original time/lon coordinates."""
+    """Remove the padding and restore the time and longitude coordinates.
+
+    Parameters
+    ----------
+    filtered : xarray.DataArray
+        Filtered field from `apply_mask_ifft`.
+    original_len : int
+        Number of time steps before padding, as returned by
+        `prepare_for_filter`.
+    reference_time : array-like
+        Time coordinate of the original data.
+    reference_lon : array-like
+        Longitude coordinate of the original data.
+
+    Returns
+    -------
+    xarray.DataArray
+        The first `original_len` time steps of `filtered`, with the two
+        coordinates, and their attributes, restored.
+    """
     out = filtered.isel(time=slice(0, original_len))
-    out = out.assign_coords(time=reference_time.values, lon=reference_lon.values)
+    out = out.assign_coords(time=np.asarray(reference_time), lon=np.asarray(reference_lon))
+    for name, ref in (("time", reference_time), ("lon", reference_lon)):
+        out[name].attrs.update(getattr(ref, "attrs", {}))
     return out
 
 
 def filter_wave(
     data: xr.DataArray,
     wave_type: str,
-    spd: float = 4.0,
+    spd: float,
     pad_zeros: int = 700,
     detrend: bool = False,
     remove_mean: bool = True,
     lat_bounds: tuple[float, float] | None = None,
     filter_spec: Mapping | None = None,
 ) -> xr.DataArray:
-    """Filter a (time, lon) or (time, lat, lon) field to a single wave band.
+    """Filter a field to one wave band: a box in wavenumber and period.
 
-    ``wave_type`` selects an entry from ``RIOS_BERRIOS_FILTERS`` unless
-    ``filter_spec`` is given explicitly (dict with k_range, period_range, direction).
-    If the input is 3D with a 'lat' dim, the field is meridionally averaged over
-    ``lat_bounds`` (inclusive) before filtering; use ``lat_bounds=None`` to average
-    over all available latitudes.
+    Parameters
+    ----------
+    data : xarray.DataArray
+        Data with ``time`` and ``lon`` dimensions and, optionally, ``lat``. It
+        must be evenly sampled in time and without missing values. The
+        longitudes, in degrees and evenly spaced, can span the full latitude
+        circle or part of it; see `fft_spacetime`.
+    wave_type : str
+        Name of a box in `RIOS_BERRIOS_FILTERS`: 'kelvin', 'advective',
+        'wig_n1' or 'mrg'. If `filter_spec` is given, any name, which is only
+        used to label the result.
+    spd : float
+        Sampling rate of `data`, in samples per day.
+    pad_zeros : int, default 700
+        Number of zeros (time steps) appended in time before the transform.
+    detrend : bool, default False
+        If True, remove the linear trend in time first.
+    remove_mean : bool, default True
+        If True, remove the time mean first.
+    lat_bounds : pair of float, optional
+        Southern and northern limit, inclusive, of the latitudes to average
+        over. The default is all latitudes. Not used if `data` has no ``lat``
+        dimension.
+    filter_spec : mapping, optional
+        A box to use in place of a named one, with the keys ``k_range``,
+        ``period_range`` and ``direction``; see `build_box_mask`.
+
+    Returns
+    -------
+    xarray.DataArray
+        The filtered field, with the ``time`` and ``lon`` dimensions and
+        coordinates of `data`. Its name is that of `data` followed by
+        ``_<wave_type>``. Its attributes are those of `data`, with the box and
+        the settings added.
+
+    Raises
+    ------
+    ValueError
+        If `wave_type` is not a named box and `filter_spec` is not given, if
+        no latitude is within `lat_bounds`, or if the data has missing values
+        after the average over latitude.
+
+    See Also
+    --------
+    build_dispersion_mask : a region bounded by dispersion curves, which can
+        be used with `apply_mask_ifft` in place of a box.
+
+    Notes
+    -----
+    If `data` has a ``lat`` dimension, it is first averaged over the
+    latitudes, without weights. An option to weight the average by area is
+    planned. To keep the latitude dimension, or to weight the average
+    yourself, use `prepare_for_filter`, `fft_spacetime`, `apply_mask_ifft`
+    and `trim_padding` directly.
+
+    Examples
+    --------
+    >>> kelvin = filter_wave(olr, "kelvin", spd=2, lat_bounds=(-10, 10))
+
+    A box of your own, here for the MJO:
+
+    >>> mjo = filter_wave(
+    ...     olr, "mjo", spd=2, lat_bounds=(-10, 10),
+    ...     filter_spec=dict(k_range=(1, 5), period_range=(30, 96), direction="eastward"),
+    ... )
     """
+    if filter_spec is None and wave_type not in RIOS_BERRIOS_FILTERS:
+        raise ValueError(
+            f"unknown wave_type {wave_type!r}: use one of {list(RIOS_BERRIOS_FILTERS)} "
+            "or give filter_spec"
+        )
     spec = filter_spec or RIOS_BERRIOS_FILTERS[wave_type]
+    attrs = dict(data.attrs)  # e.g. units, which the filtered field shares
 
     if "lat" in data.dims:
-        if lat_bounds is not None:
-            lo, hi = lat_bounds
-            data = data.sel(lat=slice(lo, hi))
-        data = data.mean(dim="lat")
+        data = _select_lats(data, lat_bounds).mean(dim="lat")
 
     padded, n_time_orig = prepare_for_filter(
         data, pad_zeros=pad_zeros, detrend=detrend, remove_mean=remove_mean,
@@ -254,6 +524,7 @@ def filter_wave(
     )
     out.name = f"{data.name or 'field'}_{wave_type}"
     out.attrs.update(
+        attrs,
         wave_type=wave_type,
         k_range=tuple(spec["k_range"]),
         period_range=tuple(spec["period_range"]),
@@ -266,32 +537,85 @@ def filter_wave(
 
 def wave_variance(
     data: xr.DataArray,
+    spd: float,
     wave_types: Sequence[str] = tuple(RIOS_BERRIOS_FILTERS.keys()),
-    spd: float = 4.0,
     pad_zeros: int = 700,
     lat_bounds: tuple[float, float] | None = (-10, 10),
     detrend: bool = False,
 ) -> xr.Dataset:
-    """Variance of raw and wave-filtered fields after meridional average.
+    """Variance of a field and of its wave-filtered parts.
 
-    Returns a Dataset with:
-      total_variance    scalar, var of the (mean-removed) meridionally-averaged field
-      filtered_variance (wave_type,), var of each filtered field
+    The field is averaged over latitude and filtered with each of the named
+    boxes of `RIOS_BERRIOS_FILTERS`.
+
+    Parameters
+    ----------
+    data : xarray.DataArray
+        Data with ``time`` and ``lon`` dimensions and, optionally, ``lat``;
+        see `filter_wave`.
+    spd : float
+        Sampling rate of `data`, in samples per day.
+    wave_types : sequence of str, optional
+        Names of the boxes in `RIOS_BERRIOS_FILTERS` to use. The default is
+        all of them.
+    pad_zeros : int, default 700
+        Number of zeros (time steps) appended in time before the transform.
+    lat_bounds : pair of float or None, default (-10, 10)
+        Southern and northern limit, inclusive, of the latitudes to average
+        over. None uses all latitudes.
+    detrend : bool, default False
+        If True, remove the linear trend in time before filtering.
+
+    Returns
+    -------
+    xarray.Dataset
+        With the variables
+
+        - ``total_variance``: variance of the latitude-mean field about its
+          time mean, over time and longitude;
+        - ``filtered_variance``: variance of each filtered field, along the
+          dimension ``wave_type``.
+
+        The attributes record the settings.
+
+    Raises
+    ------
+    ValueError
+        If no latitude is within `lat_bounds`, or if the data has missing
+        values after the average over latitude.
+
+    See Also
+    --------
+    wave_variance_dispersion : the same with boxes bounded by dispersion curves.
+
+    Notes
+    -----
+    The westward boxes overlap one another, and the boxes do not cover the
+    whole spectrum, so the filtered variances do not add up to the total.
+
+    An average over latitudes that are symmetric about the equator removes
+    antisymmetric waves such as the MRG wave. `wave_variance_dispersion`
+    filters that wave from the antisymmetric part of the field.
+
+    The average over latitude has no weights. An option to weight it by
+    area is planned.
+
+    This function returns a Dataset and `wave_variance_dispersion` a dict.
+    A future version may make the two the same.
     """
     if "lat" in data.dims:
-        if lat_bounds is not None:
-            data = data.sel(lat=slice(*lat_bounds))
-        merid = data.mean(dim="lat")
+        merid = _select_lats(data, lat_bounds).mean(dim="lat")
     else:
         merid = data
 
     total_var = float(((merid - merid.mean(dim="time")) ** 2).mean().values)
 
+    padded, n_orig = prepare_for_filter(merid, pad_zeros=pad_zeros, detrend=detrend)
+    z = fft_spacetime(padded, spd=spd)
     var_by_type = []
     for wt in wave_types:
-        f = filter_wave(
-            merid, wt, spd=spd, pad_zeros=pad_zeros, detrend=detrend, remove_mean=True,
-        )
+        mask = build_box_mask(z.wavenumber, z.frequency, **RIOS_BERRIOS_FILTERS[wt])
+        f = apply_mask_ifft(z, mask).isel(time=slice(0, n_orig))
         var_by_type.append(float((f ** 2).mean().values))  # filtered field has zero mean
 
     out = xr.Dataset(
@@ -317,21 +641,49 @@ def build_dispersion_mask(
     frequency: np.ndarray | xr.DataArray,
     wave_type: str,
 ) -> xr.DataArray:
-    """Wrapper over existing dispersion-curve masks in wavenumber_frequency_functions.
+    """Mask of the region of a wave between two dispersion curves.
 
-    Not used for the Rios-Berrios 2022 reproduction; provided so callers can swap
-    in a Wheeler-Kiladis filter (bounded by equivalent-depth dispersion curves) if
-    they want tighter regions than the simple k-T box.
+    These are the regions of ``kelvin_wave_mask``,
+    ``equatorial_rossby_wave_mask`` and ``mrg_wave_mask`` in
+    ``wavenumber_frequency_functions``, between the dispersion curves for
+    equivalent depths of 8 m and 90 m, as in Wheeler and Kiladis (1999).
 
-    The returned mask is in the numpy.fft.fft2 layout of ``fft_spacetime`` (eastward
-    at sign(k)*sign(f) < 0) and is Hermitian, so it can go straight to ``apply_mask_ifft``.
+    Parameters
+    ----------
+    wavenumber : array-like
+        Wavenumbers of the spectrum, such as ``z.wavenumber`` for a spectrum
+        ``z`` from `fft_spacetime`.
+    frequency : array-like
+        Frequencies of the spectrum, in cycles per day, such as ``z.frequency``.
+    wave_type : {'kelvin', 'er', 'mrg'}
+        The wave: Kelvin, equatorial Rossby or mixed Rossby-gravity.
+
+    Returns
+    -------
+    xarray.DataArray
+        1.0 inside the region and 0.0 outside, with dimensions
+        (``frequency``, ``wavenumber``).
+
+    Raises
+    ------
+    ValueError
+        If `wave_type` is not one of the three values.
+
+    Notes
+    -----
+    The mask is in the layout of `fft_spacetime`, where eastward waves have
+    wavenumber and frequency of opposite signs, and it is Hermitian, so it can
+    be passed to `apply_mask_ifft`.
+
+    Examples
+    --------
+    Filter a (time, lat, lon) field to Kelvin waves, keeping the latitudes:
+
+    >>> padded, ntime = prepare_for_filter(x, pad_zeros=700)
+    >>> z = fft_spacetime(padded, spd=2)
+    >>> mask = build_dispersion_mask(z.wavenumber, z.frequency, "kelvin")
+    >>> kelvin = trim_padding(apply_mask_ifft(z, mask), ntime, x.time, x.lon)
     """
-    from wavenumber_frequency_functions import (
-        kelvin_wave_mask,
-        equatorial_rossby_wave_mask,
-        mrg_wave_mask,
-    )
-
     wn_da = wavenumber if isinstance(wavenumber, xr.DataArray) else xr.DataArray(
         wavenumber, dims=("wavenumber",), coords={"wavenumber": wavenumber},
     )
@@ -339,9 +691,9 @@ def build_dispersion_mask(
         frequency, dims=("frequency",), coords={"frequency": frequency},
     )
     builders = {
-        "kelvin": kelvin_wave_mask,
-        "er": equatorial_rossby_wave_mask,
-        "mrg": mrg_wave_mask,
+        "kelvin": _wkf.kelvin_wave_mask,
+        "er": _wkf.equatorial_rossby_wave_mask,
+        "mrg": _wkf.mrg_wave_mask,
     }
     try:
         builder = builders[wave_type]
@@ -351,9 +703,9 @@ def build_dispersion_mask(
         ) from e
     # The builders use the Hayashi/plotting convention (+k eastward for f > 0), the
     # opposite of the numpy.fft.fft2 layout used here (module docstring), so evaluate
-    # them at -k. OR-ing with the (-k, -f) partner keeps the mask Hermitian; the ER
-    # builder only fills f > 0. Coordinates stay those of the inputs.
-    m = builder(-wn_da, freq_da) | builder(wn_da, -freq_da)
+    # them at -k. The builders' masks are symmetric about the origin, so the result
+    # is Hermitian. Coordinates stay those of the inputs.
+    m = builder(-wn_da, freq_da)
     return m.astype(np.float64).transpose("frequency", "wavenumber")
 
 
@@ -365,16 +717,50 @@ def build_dispersion_mask(
 # MRG from the antisymmetric projection 0.5*(northern mean - southern mean).
 # The advective band has no shallow-water curve and keeps its box.
 
-_G, _R, _OMEGA = 9.80616, 6.37122e6, 7.292e-5
+_G, _R, _OMEGA = _wkf.g, _wkf.radius, _wkf.omega  # gravity, Earth's radius, rotation rate
 _BETA = 2 * _OMEGA / _R
-EQUIV_DEPTH = (8.0, 90.0)  # m, Wheeler & Kiladis (1999)
+EQUIV_DEPTH = (8.0, 90.0)
+"""Equivalent depths, in meters, that bound the wave bands of Wheeler and Kiladis (1999)."""
 
 
 def dispersion_freq_cpd(s, he, wave_type):
-    """Dispersion-curve frequency (cycles/day, >0) at zonal wavenumber magnitude ``s``.
+    """Frequency of an equatorial wave from its shallow-water dispersion relation.
 
-    Equatorial shallow-water curves for equivalent depth ``he`` (m); ``wave_type`` is
-    'kelvin', 'wig_n1' or 'mrg'.
+    Parameters
+    ----------
+    s : array-like
+        Zonal wavenumber, as a magnitude: the number of waves around the
+        equator.
+    he : float
+        Equivalent depth, in meters.
+    wave_type : {'kelvin', 'wig_n1', 'mrg'}
+        The wave: Kelvin, n = 1 westward inertia-gravity, or mixed
+        Rossby-gravity.
+
+    Returns
+    -------
+    numpy.ndarray
+        Frequency in cycles per day, positive.
+
+    Raises
+    ------
+    ValueError
+        If `wave_type` is not one of the three values.
+
+    Notes
+    -----
+    With ``c = sqrt(g * he)``, k the wavenumber in radians per meter and beta
+    the gradient of the Coriolis parameter at the equator, the angular
+    frequency w is
+
+    - Kelvin: ``w = c * k``
+    - MRG, the westward branch of n = 0:
+      ``w = c * (-k / 2 + sqrt(k**2 / 4 + beta / c))``
+    - westward inertia-gravity, n = 1: the largest root of
+      ``w**3 - (c**2 * k**2 + 3 * beta * c) * w + beta * k * c**2 = 0``.
+      The common approximation ``w = sqrt(c**2 * k**2 + 3 * beta * c)``, which
+      drops the last term, is 1 to 8 percent too high for equivalent depths of
+      8 to 90 m.
     """
     c = np.sqrt(_G * he)
     k = np.asarray(s, dtype=float) / _R
@@ -396,10 +782,34 @@ def dispersion_freq_cpd(s, he, wave_type):
 
 
 def build_dispersion_box_mask(wavenumber, frequency, wave_type, he=EQUIV_DEPTH):
-    """Rios-Berrios box for ``wave_type`` intersected with the he-bounded dispersion band.
+    """Mask of the part of a box that lies between two dispersion curves.
 
-    Same (frequency, wavenumber) fft2 sign convention as build_box_mask; 'advective'
-    returns the plain box.
+    Parameters
+    ----------
+    wavenumber : array-like
+        Wavenumbers of the spectrum, such as ``z.wavenumber`` for a spectrum
+        ``z`` from `fft_spacetime`.
+    frequency : array-like
+        Frequencies of the spectrum, in cycles per day, such as ``z.frequency``.
+    wave_type : {'kelvin', 'advective', 'wig_n1', 'mrg'}
+        Name of a box in `RIOS_BERRIOS_FILTERS`.
+    he : pair of float, default `EQUIV_DEPTH`
+        Equivalent depths of the two dispersion curves, in meters.
+
+    Returns
+    -------
+    xarray.DataArray
+        1.0 inside the region and 0.0 outside, with dimensions
+        (``frequency``, ``wavenumber``). The attributes are those of the box,
+        with the equivalent depths added. For 'advective', which has no
+        dispersion curve, the result is the box itself.
+
+    Notes
+    -----
+    The region is the box of `build_box_mask` where the frequency is also
+    between the frequencies that `dispersion_freq_cpd` gives for the two
+    equivalent depths, inclusive. The mask is in the layout of `fft_spacetime`
+    and is Hermitian.
     """
     spec = RIOS_BERRIOS_FILTERS[wave_type]
     box = build_box_mask(wavenumber, frequency, spec["k_range"], spec["period_range"],
@@ -409,24 +819,72 @@ def build_dispersion_box_mask(wavenumber, frequency, wave_type, he=EQUIV_DEPTH):
     K, F = np.meshgrid(np.abs(np.asarray(wavenumber)), np.abs(np.asarray(frequency)))
     f1, f2 = (dispersion_freq_cpd(K, h, wave_type) for h in he)
     band = (F >= np.minimum(f1, f2)) & (F <= np.maximum(f1, f2))
-    out = box * band
+    out = box.copy(data=box.values * band)
     out.attrs.update(equivalent_depth_m=list(he))
     return out
 
 
 def wave_variance_dispersion(data, spd, pad_zeros=700, lat_bounds=(-10, 10),
                              wave_types=("kelvin", "advective", "wig_n1", "mrg")):
-    """Dispersion-bounded wave variances of a (time, lat, lon) field.
+    """Variance of a field in wave bands bounded by dispersion curves.
 
-    Returns dict: total (variance of the lat_bounds mean), and per wave type the variance
-    of the filtered field (MRG from the antisymmetric projection, all others from the mean).
-    Latitudes must be ascending and, within lat_bounds, symmetric about the equator.
+    Parameters
+    ----------
+    data : xarray.DataArray
+        Data with dimensions ``time``, ``lat`` and ``lon``, evenly sampled in
+        time and without missing values.
+    spd : float
+        Sampling rate of `data`, in samples per day.
+    pad_zeros : int, default 700
+        Number of zeros (time steps) appended in time before the transform.
+    lat_bounds : pair of float, default (-10, 10)
+        Southern and northern limit, inclusive, of the latitudes to use. The
+        latitudes within them must be symmetric about the equator.
+    wave_types : sequence of str, optional
+        Names of the boxes in `RIOS_BERRIOS_FILTERS` to use. The default is
+        all of them.
+
+    Returns
+    -------
+    dict
+        ``total`` is the variance of the latitude-mean field about its time
+        mean. Each name in `wave_types` gives the variance of the field
+        filtered with `build_dispersion_box_mask` for that wave.
+
+    Raises
+    ------
+    ValueError
+        If the latitudes within `lat_bounds` are not symmetric about the
+        equator or do not cover both hemispheres, or if the data has missing
+        values.
+
+    See Also
+    --------
+    wave_variance : the same with plain boxes, as in Rios-Berrios et al. (2022).
+
+    Notes
+    -----
+    A box applied to the latitude-mean field admits background power away from
+    the dispersion curve of the wave, and a mean over latitudes that are
+    symmetric about the equator removes antisymmetric waves. So, here, the
+    Kelvin, n = 1 westward inertia-gravity and MRG boxes are bounded by two
+    dispersion curves, and the MRG wave is filtered from the antisymmetric
+    part of the field, half the difference between the mean of the northern
+    latitudes and the mean of the southern latitudes. The other waves are
+    filtered from the mean over all the latitudes. The advective band has no
+    dispersion curve and keeps its box.
+
+    The averages over latitude have no weights. An option to weight them by
+    area is planned.
+
+    This function returns a dict and `wave_variance` a Dataset. A future
+    version may make the two the same.
     """
-    d = data.sel(lat=slice(*lat_bounds)).astype("float64")
+    d = _select_lats(data, lat_bounds).astype("float64")
     lat = d.lat.values
     if not (lat > 0).any() or not np.allclose(lat, -lat[::-1]):
         raise ValueError(
-            f"latitudes within {lat_bounds} must be ascending, symmetric about the "
+            f"latitudes within {lat_bounds} must be symmetric about the "
             f"equator and cover both hemispheres; got {lat}"
         )
     sym = d.mean("lat")

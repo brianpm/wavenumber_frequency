@@ -31,10 +31,8 @@ def plot_normalized_symmetric_spectrum(s, ofil=None):
     """Basic plot of normalized symmetric power spectrum with shallow water curves."""
     fb = [0, .8]  # frequency bounds for plot
     # get data for dispersion curves:
-    swfreq,swwn = wf.genDispersionCurves()
-    # swfreq.shape # -->(6, 3, 50)
-    swf = np.where(swfreq == 1e20, np.nan, swfreq)
-    swk = np.where(swwn == 1e20, np.nan, swwn)
+    swf, swk = wf.genDispersionCurves()  # NaN where a wave has no solution
+    # swf.shape # -->(6, 3, 50)
 
     fig, ax = plt.subplots()
     c = 'darkgray' # COLOR FOR DISPERSION LINES/LABELS
@@ -60,10 +58,8 @@ def plot_normalized_asymmetric_spectrum(s, ofil=None):
 
     fb = [0, .8]  # frequency bounds for plot
     # get data for dispersion curves:
-    swfreq,swwn = wf.genDispersionCurves()
-    # swfreq.shape # -->(6, 3, 50)
-    swf = np.where(swfreq == 1e20, np.nan, swfreq)
-    swk = np.where(swwn == 1e20, np.nan, swwn)
+    swf, swk = wf.genDispersionCurves()  # NaN where a wave has no solution
+    # swf.shape # -->(6, 3, 50)
 
     fig, ax = plt.subplots()
     c = 'darkgray' # COLOR FOR DISPERSION LINES/LABELS

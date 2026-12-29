@@ -1,55 +1,63 @@
+"""Wavenumber-frequency (Wheeler-Kiladis) spectra with xarray.
+
+`spacetime_power` computes the space-time power spectrum of a (time, lat, lon)
+field, following NCL's ``wkSpaceTime``. The other functions estimate the
+background spectrum (`smooth_wavefreq`, `smooth_wavefreq_frequency_dependent`,
+`estimate_background_parametric`), give the shallow-water dispersion curves of
+equatorial waves (`genDispersionCurves`, ``*_wave_dispersion``) and mask the
+regions of the spectrum that belong to a wave (``*_wave_mask``).
+
+Conventions
+-----------
+Spectra have the dimensions ``wavenumber`` (zonal wavenumber) and ``frequency``
+(cycles per day). A wave propagates eastward where wavenumber and frequency
+have the same sign, and westward where the signs differ. The spectrum of real
+data is symmetric about the origin: (k, f) and (-k, -f) are the same wave.
+
+References
+----------
+Wheeler, M., and G. N. Kiladis, 1999: Convectively coupled equatorial waves:
+Analysis of clouds and temperature in the wavenumber-frequency domain.
+J. Atmos. Sci., 56, 374-399.
+"""
 import xarray as xr
 import numpy as np
+from scipy.ndimage import gaussian_filter1d
 from scipy.signal import convolve2d, detrend
-import time
-from contextlib import contextmanager
 import logging
 
-logging.basicConfig(level=logging.DEBUG)
+logger = logging.getLogger(__name__)
 
 # module data
 radius = 6.37122e06  # [m]   average radius of earth
-g = 9.80665  # [m/s] gravity at 45 deg lat used by the WMO
+g = 9.80665  # [m/s^2] gravity at 45 deg lat used by the WMO
 omega = 7.292e-05  # [1/s] earth's angular vel
 
 
-def helper():
-    """Prints all the functions that are included in this module."""
-    f = [
-        "decompose2SymAsym(arr)",
-        "rmvAnnualCycle(data, spd, fCrit)",
-        "convolvePosNeg(arr, k, dim, boundary_index)",
-        "simple_smooth_kernel()",
-        "smooth_wavefreq(data, kern=None, nsmooth=None, freq_ax=None, freq_name=None)",
-        "resolveWavesHayashi( varfft: xr.DataArray, nDayWin: int, spd: int ) -> xr.DataArray",
-        "split_hann_taper(series_length, fraction)",
-        "spacetime_power(data, segsize=96, noverlap=60, spd=1, latitude_bounds=None, dosymmetries=False, rmvLowFrq=False)",
-        "genDispersionCurves(nWaveType=6, nPlanetaryWave=50, rlat=0, Ahe=[50, 25, 12])",
-    ]
-    [print(fe) for fe in f]
-
-
-@contextmanager
-def optional_timer(enabled=True, name=""):
-    """Optional timer to include for profiling bits of code."""
-    if enabled:
-        start = time.perf_counter()
-        yield
-        elapsed = time.perf_counter() - start
-        print(f"{name} took {elapsed:.6f} seconds")
-    else:
-        yield
-
-
 def decompose2SymAsym(arr):
-    """Mimic NCL function to decompose into symmetric and asymmetric parts.
+    """Put the symmetric and antisymmetric parts of a field in one array.
 
-    arr: xarra DataArray
+    Follows the NCL convention: the returned array holds the part of the field
+    that is symmetric about the equator in the Southern Hemisphere, and the
+    antisymmetric part in the Northern Hemisphere.
 
-    return: DataArray with symmetric in SH, asymmetric in NH
+    Parameters
+    ----------
+    arr : xarray.DataArray
+        Field with a ``lat`` dimension. The latitudes must be symmetric about
+        the equator.
 
-    Note:
-        This function produces indistinguishable results from NCL version.
+    Returns
+    -------
+    xarray.DataArray
+        Array with the shape and coordinates of `arr`. South of the equator it
+        is the symmetric part, ``0.5 * (arr(lat) + arr(-lat))``, and north of
+        the equator the antisymmetric part, ``0.5 * (arr(lat) - arr(-lat))``.
+        A latitude exactly on the equator keeps the values of `arr`.
+
+    Notes
+    -----
+    The results are indistinguishable from NCL's ``decompose2SymAsym``.
     """
     lat_dim = arr.dims.index("lat")
     # flag to follow NCL convention and put symmetric component in SH
@@ -67,173 +75,269 @@ def decompose2SymAsym(arr):
 
 
 def rmvAnnualCycle(data, spd, fCrit):
-    """remove frequencies less than fCrit from data.
+    """Remove frequencies lower than `fCrit` from the data, keeping the time mean.
 
-    data: xarray DataArray
-    spd: sampling frequency in samples-per-day
-    fCrit: frequency threshold in cycles per day; remove frequencies < fCrit
+    Parameters
+    ----------
+    data : xarray.DataArray
+        Data with a ``time`` dimension, evenly sampled in time and without
+        missing values.
+    spd : int or float
+        Sampling rate, in samples per day.
+    fCrit : float
+        Cutoff frequency in cycles per day. Frequencies lower than this are
+        removed, other than the zero frequency.
 
-    return: xarray DataArray, shape of data
+    Returns
+    -------
+    xarray.DataArray
+        The filtered data, with the dimensions and coordinates of `data`.
 
-    Note: fft/ifft preserves the mean because z = fft(x), z[0] is the mean.
-          To keep the mean here, we need to keep the 0 frequency.
+    Notes
+    -----
+    The data is Fourier transformed in time, the coefficients of the low
+    frequencies are set to zero, and the result is transformed back. The zero
+    frequency is the time mean and is kept.
 
-    Note: This function reproduces the results from the NCL version.
-
-    Note: Two methods are available, one using fft/ifft and the other rfft/irfft.
-          They both produce output that is indistinguishable from NCL's result.
+    This reproduces the results of NCL's ``rmvAnnualCycle``.
     """
     dimz = data.sizes
     ntim = dimz["time"]
     time_ax = list(data.dims).index("time")
-    # Method 1: Uses the complex FFT, returns the negative frequencies too, but they
+    # Uses the complex FFT, returns the negative frequencies too, but they
     # should be redundant b/c they are conjugate of positive ones.
     cf = np.fft.fft(data.values, axis=time_ax)
     freq = np.fft.fftfreq(ntim, 1 / spd)  # cycles per day
-    cf[(freq != 0) & (np.abs(freq) < fCrit), ...] = 0.0  # keeps the mean
-    z = np.fft.ifft(cf, n=ntim, axis=0)
-    # Method 2: Uses the real FFT. In this case,
-    # cf = np.fft.rfft(data.values, axis=time_ax)
-    # freq = np.linspace(1, (ntim*spd)//2, (ntim*spd)//2) / ntim
-    # fcrit_ndx = np.argwhere(freq < fCrit).max()
-    # if fcrit_ndx > 1:
-    #     cf[1:fcrit_ndx+1, ...] = 0.0
-    # z = np.fft.irfft(cf, n=ntim, axis=0)
+    low = (freq != 0) & (np.abs(freq) < fCrit)  # keeps the mean
+    cf[(slice(None),) * time_ax + (low,)] = 0.0
+    z = np.fft.ifft(cf, n=ntim, axis=time_ax)
     z = xr.DataArray(z.real, dims=data.dims, coords=data.coords)
     return z
 
 
 def convolvePosNeg(arr, k, dim, boundary_index):
-    """Apply convolution of (arr, k) excluding data at boundary_index in dimension dim.
+    """Convolve a 2-D array with a kernel, separately on each side of one index.
 
-    arr: numpy ndarray of data
-    k: numpy ndarray, same dimension as arr, this should be the kernel
-    dim: integer indicating the axis of arr to split
-    boundary_index: integer indicating the position to split dim
+    Parameters
+    ----------
+    arr : numpy.ndarray
+        2-D array of data.
+    k : numpy.ndarray
+        2-D kernel.
+    dim : int
+        Axis of `arr` along which to split it.
+    boundary_index : int or None
+        Position along `dim` at which to split. If None, the whole array is
+        convolved without splitting.
 
-    Split array along dim at boundary_index;
-    perform convolution on each sub-array;
-    reconstruct output array from the two subarrays;
-    the values of output at boundary_index of dim will be same as input.
+    Returns
+    -------
+    numpy.ndarray
+        Copy of `arr` in which the part before `boundary_index` and the part
+        after it have each been convolved with `k`. The values at
+        `boundary_index` are those of `arr`.
 
-    `convolve2d` is `scipy.signal.convolve2d()`
+    Notes
+    -----
+    Each part is convolved with ``scipy.signal.convolve2d(part, k,
+    boundary="symm", mode="same")``: the edges are reflected, so with a
+    normalized kernel the sum is preserved.
     """
-    # arr: numpy ndarray
     oarr = arr.copy()  # maybe not good to make a fresh copy every time?
-    # first pass is [0 : boundary_index)
-    slc1 = [slice(None)] * arr.ndim
-    slc1[dim] = slice(None, boundary_index)
-    arr1 = arr[tuple(slc1)]
-    ans1 = convolve2d(arr1, k, boundary="symm", mode="same")
-    # second pass is [boundary_index+1, end]
-    slc2 = [slice(None)] * arr.ndim
-    slc2[dim] = slice(boundary_index + 1, None)
-    arr2 = arr[tuple(slc2)]
-    ans2 = convolve2d(arr2, k, boundary="symm", mode="same")
-    # fill in the output array
-    oarr[tuple(slc1)] = ans1
-    oarr[tuple(slc2)] = ans2
+    if boundary_index is None:
+        parts = [slice(None)]
+    else:  # [0 : boundary_index) and [boundary_index+1, end]
+        parts = [slice(None, boundary_index), slice(boundary_index + 1, None)]
+    for part in parts:
+        slc = [slice(None)] * arr.ndim
+        slc[dim] = part
+        slc = tuple(slc)
+        if arr[slc].size:  # a side is empty when boundary_index is at an end
+            oarr[slc] = convolve2d(arr[slc], k, boundary="symm", mode="same")
     return oarr
 
 
+def _freq_axis(data, freq_name, freq_ax):
+    """Locate the frequency dimension of a spectrum.
+
+    Parameters
+    ----------
+    data : xarray.DataArray
+        The spectrum.
+    freq_name : str or None
+        Name of the frequency dimension.
+    freq_ax : int or None
+        Axis number of the frequency dimension, used if `freq_name` is None.
+
+    Returns
+    -------
+    axis : int
+        Axis number of the frequency dimension.
+    name : str
+        Name of the frequency dimension.
+    nzero : int or None
+        Index of the zero frequency, or None if the frequency coordinate does
+        not contain zero. Without a coordinate, the middle index is returned.
+
+    Raises
+    ------
+    TypeError
+        If `data` is not a DataArray.
+    ValueError
+        If both `freq_name` and `freq_ax` are None.
+    """
+    if not isinstance(data, xr.DataArray):
+        raise TypeError(f"data must be an xarray.DataArray, not {type(data).__name__}")
+    if freq_name is None:
+        if freq_ax is None:
+            raise ValueError("need freq_name or freq_ax to find the frequency dimension")
+        freq_name = data.dims[freq_ax]
+    if freq_name in data.coords:
+        zero = np.flatnonzero(data[freq_name].values == 0)
+        nzero = int(zero[0]) if zero.size else None
+    else:
+        nzero = data.sizes[freq_name] // 2  # no coordinate: assume a centered axis
+    return data.dims.index(freq_name), freq_name, nzero
+
+
 def simple_smooth_kernel():
-    """Provide a very simple smoothing kernel."""
+    """Return a small smoothing kernel, a 5-point stencil.
+
+    Returns
+    -------
+    numpy.ndarray
+        The 3 x 3 array ``[[0, 1, 0], [1, 4, 1], [0, 1, 0]] / 8``.
+    """
     kern = np.array([[0, 1, 0], [1, 4, 1], [0, 1, 0]])
     return kern / kern.sum()
 
 
 def smooth_wavefreq(data, kern=None, nsmooth=None, freq_ax=None, freq_name=None):
-    """Apply a convolution of (data,kern) nsmooth times.
-    The convolution is applied separately to the positive and negative frequencies.
-    Either the name (freq_name: str) or axis index (freq_ax: int) of frequency is required, with the name preferred.
+    """Smooth a wavenumber-frequency spectrum by repeated convolution.
+
+    A heavily smoothed spectrum is the usual estimate of the background, by
+    which the raw spectrum is divided to show the wave signals.
+
+    Parameters
+    ----------
+    data : xarray.DataArray
+        2-D spectrum, with a wavenumber and a frequency dimension in either
+        order. For the output of ``spacetime_power(..., dosymmetries=True)``,
+        smooth each component or their mean.
+    kern : numpy.ndarray, optional
+        2-D smoothing kernel. The default is `simple_smooth_kernel`.
+    nsmooth : int, optional
+        Number of times to apply the kernel. The default is 20.
+    freq_ax : int, optional
+        Axis number of the frequency dimension. Needed if `freq_name` is not
+        given.
+    freq_name : str, optional
+        Name of the frequency dimension. Preferred over `freq_ax`.
+
+    Returns
+    -------
+    xarray.DataArray
+        The smoothed spectrum, with the dimensions and coordinates of `data`.
+
+    Raises
+    ------
+    TypeError
+        If `data` is not a DataArray.
+    ValueError
+        If neither `freq_name` nor `freq_ax` is given.
+
+    Notes
+    -----
+    The positive and the negative frequencies are smoothed separately, and the
+    zero frequency is left as it is. The zero frequency is located from the
+    frequency coordinate; if the coordinate does not contain zero, the whole
+    array is smoothed together.
+
+    Examples
+    --------
+    >>> power = spacetime_power(data, dosymmetries=True)
+    >>> background = smooth_wavefreq(power.mean("component"), nsmooth=50, freq_name="frequency")
+    >>> normalized = power / background
     """
-    assert isinstance(data, xr.DataArray)
     if kern is None:
         kern = simple_smooth_kernel()
     if nsmooth is None:
         nsmooth = 20
-    if freq_name is not None:
-        axnum = list(data.dims).index(freq_name)
-        nzero = (
-            data.sizes[freq_name] // 2
-        )  # <-- THIS IS SUPPOSED TO BE THE INDEX AT FREQ==0.0
-    elif freq_ax is not None:
-        axnum = freq_ax
-        nzero = data.shape[freq_ax] // 2
-    else:
-        raise ValueError(
-            "smooth_wavefreq needs to know how to find frequency dimension."
-        )
-    smth1pass = convolvePosNeg(
-        data, kern, axnum, nzero
-    )  # this is a custom function to skip 0-frequency (mean)
-    # note: the convolution is strictly 2D and the boundary condition is symmetric --> if kernel is normalized, preserves the sum.
-    smth1pass = xr.DataArray(
-        smth1pass, dims=data.dims, coords=data.coords
-    )  # ~copy_metadata
-    # repeat smoothing many times:
-    smthNpass = smth1pass.values.copy()
+    axnum, _, nzero = _freq_axis(data, freq_name, freq_ax)
+    # convolvePosNeg skips the 0-frequency (mean). The convolution is strictly 2D and
+    # the boundary condition is symmetric --> if kernel is normalized, preserves the sum.
+    smthNpass = data.values.copy()
     for i in range(nsmooth):
         smthNpass = convolvePosNeg(smthNpass, kern, axnum, nzero)
     return xr.DataArray(smthNpass, dims=data.dims, coords=data.coords)
 
 
 def smooth_wavefreq_frequency_dependent(data, kern=None, freq_bands=None, nsmooth_bands=None, freq_ax=None, freq_name=None):
-    """Apply frequency-dependent smoothing to wavenumber-frequency spectrum.
+    """Smooth a wavenumber-frequency spectrum, more heavily at low frequencies.
 
-    This function applies different numbers of smoothing passes to different frequency bands,
-    following the approach from tropical_diagnostics where more smoothing is applied at low
-    frequencies to better capture the background spectral envelope.
+    Different numbers of smoothing passes are applied in different frequency
+    bands, following the approach of the ``tropical_diagnostics`` package. More
+    smoothing at low frequencies helps the background follow the spectral
+    envelope where sharp drop-offs cause artifacts with uniform smoothing.
 
     Parameters
     ----------
     data : xarray.DataArray
-        Input wavenumber-frequency spectrum to smooth
+        2-D spectrum, with a wavenumber and a frequency dimension in either
+        order.
     kern : numpy.ndarray, optional
-        Smoothing kernel. If None, uses simple_smooth_kernel() (default: None)
-    freq_bands : list of float, optional
-        Frequency band boundaries in cpd. Default: [0.0, 0.2, 0.5, 2.0]
-        Creates bands: [0.0-0.2), [0.2-0.5), [0.5-2.0]
-    nsmooth_bands : list of int, optional
-        Number of smoothing passes for each frequency band.
-        Default: [100, 50, 20] (more smoothing at low frequencies)
-        Length must be len(freq_bands) - 1
+        2-D smoothing kernel. The default is `simple_smooth_kernel`.
+    freq_bands : sequence of float, optional
+        Boundaries of the frequency bands, in cycles per day and increasing.
+        The default, ``[0.0, 0.2, 0.5, 2.0]``, makes three bands: below 0.2,
+        0.2 to 0.5, and 0.5 and above. A band includes its lower boundary. The
+        first and the last band are open-ended: frequencies below the first
+        boundary belong to the first band, and frequencies at or above the last
+        boundary belong to the last band.
+    nsmooth_bands : sequence of int, optional
+        Number of smoothing passes in each band; one fewer value than
+        `freq_bands`. The default is ``[100, 50, 20]``.
     freq_ax : int, optional
-        Axis index of frequency dimension (default: None)
+        Axis number of the frequency dimension. Needed if `freq_name` is not
+        given.
     freq_name : str, optional
-        Name of frequency dimension, preferred over freq_ax (default: None)
+        Name of the frequency dimension. Preferred over `freq_ax`.
 
     Returns
     -------
     xarray.DataArray
-        Smoothed spectrum with same dimensions and coordinates as input
+        The smoothed spectrum, with the dimensions and coordinates of `data`.
+
+    Raises
+    ------
+    TypeError
+        If `data` is not a DataArray.
+    ValueError
+        If neither `freq_name` nor `freq_ax` is given, or if the lengths of
+        `freq_bands` and `nsmooth_bands` are inconsistent.
 
     Notes
     -----
-    - Applies convolution separately to positive and negative frequencies
-    - Zero frequency is preserved (not smoothed)
-    - Default settings inspired by tropical_diagnostics approach:
-      * Low frequencies (< 0.2 cpd): 100 smoothing passes
-      * Mid frequencies (0.2-0.5 cpd): 50 passes
-      * High frequencies (> 0.5 cpd): 20 passes
-    - This helps the background better capture the spectral envelope at low frequencies
-      where sharp drop-offs can cause artifacts with uniform smoothing
+    The bands apply to the absolute value of the frequency. As in
+    `smooth_wavefreq`, positive and negative frequencies are smoothed
+    separately and the zero frequency is left as it is.
+
+    The whole array is smoothed with the kernel pass after pass. Each band
+    keeps the values the array had after that band's number of passes.
 
     Examples
     --------
-    >>> # Use default frequency-dependent smoothing
-    >>> bg = smooth_wavefreq_frequency_dependent(spectrum, freq_name='frequency')
-    >>>
-    >>> # Custom frequency bands and smoothing
-    >>> bg = smooth_wavefreq_frequency_dependent(
+    >>> background = smooth_wavefreq_frequency_dependent(spectrum, freq_name="frequency")
+
+    Custom frequency bands and numbers of passes:
+
+    >>> background = smooth_wavefreq_frequency_dependent(
     ...     spectrum,
     ...     freq_bands=[0.0, 0.1, 0.3, 1.0],
     ...     nsmooth_bands=[150, 75, 30],
-    ...     freq_name='frequency'
+    ...     freq_name="frequency",
     ... )
     """
-    assert isinstance(data, xr.DataArray), "Input data must be xarray.DataArray"
-
     # Set defaults
     if kern is None:
         kern = simple_smooth_kernel()
@@ -254,30 +358,13 @@ def smooth_wavefreq_frequency_dependent(data, kern=None, freq_bands=None, nsmoot
         )
 
     # Get frequency dimension info
-    if freq_name is not None:
-        axnum = list(data.dims).index(freq_name)
-        nzero = data.sizes[freq_name] // 2  # Index at freq == 0.0
-        freq_coord = data[freq_name].values
-    elif freq_ax is not None:
-        axnum = freq_ax
-        nzero = data.shape[freq_ax] // 2
-        freq_coord = data.coords[data.dims[freq_ax]].values
-    else:
-        raise ValueError(
-            "smooth_wavefreq_frequency_dependent needs freq_name or freq_ax"
-        )
-
-    # Sort bands by number of smoothing passes (ascending)
-    # This allows us to apply smoothing incrementally
-    sorted_indices = np.argsort(nsmooth_bands)
+    axnum, freq_name, nzero = _freq_axis(data, freq_name, freq_ax)
+    freq_coord = data[freq_name].values
 
     # Create mapping of frequency index to target smoothing passes
     freq_abs = np.abs(freq_coord)
-    target_smoothing = np.zeros(len(freq_coord), dtype=int)
-
-    for i, (f_low, f_high) in enumerate(zip(freq_bands[:-1], freq_bands[1:])):
-        band_mask = (freq_abs >= f_low) & (freq_abs < f_high)
-        target_smoothing[band_mask] = nsmooth_bands[i]
+    # digitize on the interior boundaries, so the first and last bands are open-ended
+    target_smoothing = np.asarray(nsmooth_bands)[np.digitize(freq_abs, freq_bands[1:-1])]
 
     # Initialize with input data
     result = data.values.copy()
@@ -285,6 +372,7 @@ def smooth_wavefreq_frequency_dependent(data, kern=None, freq_bands=None, nsmoot
     # Apply smoothing incrementally
     # Start with minimum smoothing, then add more for bands that need it
     smoothing_levels = sorted(set(nsmooth_bands))
+    saved_states = {}
 
     for level_idx, current_level in enumerate(smoothing_levels):
         if level_idx == 0:
@@ -310,8 +398,6 @@ def smooth_wavefreq_frequency_dependent(data, kern=None, freq_bands=None, nsmoot
                 slc = [slice(None)] * result.ndim
                 slc[axnum] = freq_mask
                 # Store this in a temporary array for later restoration
-                if level_idx == 0:
-                    saved_states = {}
                 saved_states[current_level] = result[tuple(slc)].copy()
 
     # Now restore the saved states for frequencies that needed less smoothing
@@ -328,354 +414,304 @@ def smooth_wavefreq_frequency_dependent(data, kern=None, freq_bands=None, nsmoot
 
 def estimate_background_parametric(data, method='polynomial', poly_degree=3,
                                    initial_smooth_passes=20, freq_ax=None, freq_name=None):
-    """Estimate background spectrum using parametric model fitting.
+    """Estimate the background spectrum by fitting a smooth model.
 
-    This function fits a smooth parametric model to the spectrum to estimate the
-    background, which can better capture gradual spectral envelopes than pure smoothing,
-    especially when the spectrum has sharp features at low frequencies.
+    A parametric model can follow a gradual spectral envelope better than
+    smoothing alone, especially when the spectrum has sharp features at low
+    frequencies.
 
     Parameters
     ----------
     data : xarray.DataArray
-        Input wavenumber-frequency spectrum
-    method : str, optional
-        Parametric model type. Options:
-        - 'polynomial': 2D polynomial surface fit (default)
-        - 'rednoise': Red-noise model fit
-        - 'hybrid': Polynomial at low freq, smoothing at high freq
-    poly_degree : int, optional
-        Degree of polynomial for 'polynomial' method (default: 3)
-        Higher degree captures more spectral structure
-    initial_smooth_passes : int, optional
-        Number of smoothing passes to apply before fitting (default: 20)
-        Removes fine-scale wave features before model fitting
+        2-D spectrum, with a wavenumber and a frequency dimension in either
+        order.
+    method : {'polynomial', 'rednoise', 'hybrid'}, default 'polynomial'
+        The model to fit:
+
+        - 'polynomial': a 2-D polynomial in wavenumber and frequency, fit to
+          the logarithm of the spectrum.
+        - 'rednoise': a power law in frequency, fit separately at each
+          wavenumber.
+        - 'hybrid': a 2-D polynomial (of degree 2 at most) fit to frequencies
+          up to 0.05 cycles per day, blended into the smoothed spectrum, which
+          is used alone above about 0.08 cycles per day.
+    poly_degree : int, default 3
+        Degree of the polynomial for the 'polynomial' and 'hybrid' methods. A
+        higher degree follows more of the structure of the spectrum.
+    initial_smooth_passes : int, default 20
+        Number of passes of `smooth_wavefreq` applied before the fit, to remove
+        the wave signals.
     freq_ax : int, optional
-        Axis index of frequency dimension
+        Axis number of the frequency dimension. Needed if `freq_name` is not
+        given.
     freq_name : str, optional
-        Name of frequency dimension, preferred over freq_ax
+        Name of the frequency dimension. Preferred over `freq_ax`.
 
     Returns
     -------
     xarray.DataArray
-        Estimated background spectrum with same dimensions as input
+        The background spectrum, with the dimensions and coordinates of `data`.
+        It is NaN at the zero frequency.
+
+    Raises
+    ------
+    TypeError
+        If `data` is not a DataArray.
+    ValueError
+        If `method` is not one of the three above, if `data` is not 2-D, or if
+        neither `freq_name` nor `freq_ax` is given.
 
     Notes
     -----
-    - First applies moderate smoothing to remove wave signatures
-    - Then fits parametric model to capture broad spectral envelope
-    - Handles sharp spectral features better than pure smoothing
-    - Zero frequency is excluded from fitting and set to original value
+    The spectrum is first smoothed with `smooth_wavefreq`, and the model is
+    fit to the smoothed spectrum. The fits use the absolute value of the
+    frequency, and leave out the zero frequency and any values that are not
+    positive and finite.
 
-    The polynomial method fits:
-        log(P) = sum_{i,j} c_ij * k^i * f^j
-    where k is wavenumber, f is frequency, and c_ij are coefficients
+    The polynomial model is ``log(P) = sum of c_ij * k**i * f**j`` over
+    ``i + j <= poly_degree``, where k is the wavenumber and f the frequency.
+    The power law is ``P = A * f**slope``, a straight line in log(P) against
+    log(f).
 
     Examples
     --------
-    >>> # Polynomial background (recommended for sharp low-freq features)
-    >>> bg = estimate_background_parametric(spectrum, method='polynomial',
-    ...                                      poly_degree=3, freq_name='frequency')
-    >>>
-    >>> # Hybrid approach
-    >>> bg = estimate_background_parametric(spectrum, method='hybrid',
-    ...                                      freq_name='frequency')
+    >>> background = estimate_background_parametric(
+    ...     spectrum, method="polynomial", poly_degree=3, freq_name="frequency"
+    ... )
+    >>> background = estimate_background_parametric(spectrum, method="hybrid", freq_name="frequency")
     """
-    assert isinstance(data, xr.DataArray), "Input must be xarray.DataArray"
-
-    # Get frequency dimension info
-    if freq_name is not None:
-        axnum = list(data.dims).index(freq_name)
-        nzero = data.sizes[freq_name] // 2
-        freq_coord = data[freq_name].values
-        freq_dim_name = freq_name
-    elif freq_ax is not None:
-        axnum = freq_ax
-        nzero = data.shape[freq_ax] // 2
-        freq_dim_name = data.dims[freq_ax]
-        freq_coord = data.coords[freq_dim_name].values
-    else:
-        raise ValueError("Need freq_name or freq_ax")
-
-    # Get wavenumber dimension (assume it's the other dimension for 2D data)
-    wn_dim_idx = 1 - axnum  # For 2D: if freq is dim 0, wn is dim 1, and vice versa
-    wn_dim_name = data.dims[wn_dim_idx]
-    wn_coord = data[wn_dim_name].values
+    if method not in ("polynomial", "rednoise", "hybrid"):
+        raise ValueError(f"Unknown method: {method}")
+    axnum, freq_dim_name, nzero = _freq_axis(data, freq_name, freq_ax)
+    if data.ndim != 2:
+        raise ValueError(f"data must be 2-D (wavenumber and frequency); got dims {data.dims}")
+    # the fits use the absolute frequency (symmetric about zero)
+    freq_abs = np.abs(data[freq_dim_name].values)
+    wn_coord = data[data.dims[1 - axnum]].values
 
     # Step 1: Apply initial smoothing to remove wave features
-    print(f"  Applying {initial_smooth_passes} smoothing passes...")
-    smoothed = smooth_wavefreq(data, nsmooth=initial_smooth_passes,
-                               freq_name=freq_dim_name)
+    logger.info(f"Applying {initial_smooth_passes} smoothing passes")
+    smoothed = smooth_wavefreq(data, nsmooth=initial_smooth_passes, freq_name=freq_dim_name)
 
-    if method == 'polynomial':
-        print(f"  Fitting {poly_degree}-degree 2D polynomial model...")
-        background = _fit_polynomial_background(
-            smoothed, wn_coord, freq_coord, poly_degree,
-            axnum, nzero, freq_dim_name, wn_dim_name
-        )
-    elif method == 'rednoise':
-        print("  Fitting red-noise model...")
-        background = _fit_rednoise_background(
-            smoothed, wn_coord, freq_coord,
-            axnum, nzero, freq_dim_name, wn_dim_name
-        )
-    elif method == 'hybrid':
-        print("  Fitting hybrid model (polynomial low-freq, smoothing high-freq)...")
-        background = _fit_hybrid_background(
-            smoothed, data, wn_coord, freq_coord, poly_degree,
-            axnum, nzero, freq_dim_name, wn_dim_name
-        )
+    # Step 2: Fit the model. The fits work on (wavenumber, frequency) arrays.
+    logger.info(f"Fitting the {method} background model")
+    values = np.moveaxis(smoothed.values, axnum, -1)
+    if method == "polynomial":
+        background = _fit_polynomial_background(values, wn_coord, freq_abs, poly_degree)
+    elif method == "rednoise":
+        background = _fit_rednoise_background(values, freq_abs)
     else:
-        raise ValueError(f"Unknown method: {method}")
+        background = _fit_hybrid_background(values, wn_coord, freq_abs, poly_degree)
 
+    if nzero is not None:
+        background[:, nzero] = np.nan  # zero frequency is not part of the background
+    return smoothed.copy(data=np.moveaxis(background, -1, axnum))
+
+
+def _poly2d_terms(wn, freq, degree):
+    """Evaluate the terms of a 2-D polynomial.
+
+    Parameters
+    ----------
+    wn, freq : numpy.ndarray
+        The two variables, of the same shape.
+    degree : int
+        Degree of the polynomial.
+
+    Returns
+    -------
+    numpy.ndarray
+        ``wn**i * freq**j`` for all ``i + j <= degree``, along a new last axis.
+    """
+    return np.stack(
+        [wn**i * freq ** (total - i) for total in range(degree + 1) for i in range(total + 1)],
+        axis=-1,
+    )
+
+
+def _fit_log_polynomial(values, wn, freq, valid, degree):
+    """Fit a 2-D polynomial to the logarithm of a spectrum by least squares.
+
+    Parameters
+    ----------
+    values : numpy.ndarray
+        The spectrum.
+    wn, freq : numpy.ndarray
+        Wavenumber and frequency of each value, with the shape of `values`.
+        They should be scaled to order 1, for numerical stability.
+    valid : numpy.ndarray of bool
+        The values to fit; they must be positive.
+    degree : int
+        Degree of the polynomial.
+
+    Returns
+    -------
+    numpy.ndarray
+        exp(polynomial), evaluated at every point of `values`.
+    """
+    # log(P) = c00 + c10*k + c01*f + c20*k^2 + c11*k*f + c02*f^2 + ...
+    coeffs = np.linalg.lstsq(
+        _poly2d_terms(wn[valid], freq[valid], degree), np.log(values[valid]), rcond=None
+    )[0]
+    return np.exp(_poly2d_terms(wn, freq, degree) @ coeffs)
+
+
+def _fit_polynomial_background(values, wn_coord, freq_abs, degree):
+    """Fit a 2-D polynomial to the logarithm of a spectrum.
+
+    Parameters
+    ----------
+    values : numpy.ndarray
+        Spectrum with dimensions (wavenumber, frequency).
+    wn_coord : numpy.ndarray
+        The wavenumbers.
+    freq_abs : numpy.ndarray
+        The absolute values of the frequencies.
+    degree : int
+        Degree of the polynomial.
+
+    Returns
+    -------
+    numpy.ndarray
+        The fitted background, with the shape of `values`.
+    """
+    wn_mesh, freq_mesh = np.meshgrid(wn_coord, freq_abs, indexing="ij")
+    # Exclude zero frequency and any NaN/inf values
+    valid = (freq_mesh > 0) & np.isfinite(values) & (values > 0)
+    return _fit_log_polynomial(
+        values, wn_mesh / np.max(np.abs(wn_coord)), freq_mesh / np.max(freq_abs), valid, degree
+    )
+
+
+def _fit_rednoise_background(values, freq_abs):
+    """Fit a power law in frequency at each wavenumber.
+
+    Parameters
+    ----------
+    values : numpy.ndarray
+        Spectrum with dimensions (wavenumber, frequency).
+    freq_abs : numpy.ndarray
+        The absolute values of the frequencies.
+
+    Returns
+    -------
+    numpy.ndarray
+        The fitted background, with the shape of `values`. A wavenumber with
+        fewer than four values to fit gets the mean of its spectrum.
+
+    Notes
+    -----
+    The model is ``P(f) = A * f**slope``, which is a straight line in log(P)
+    against log(f); that line is what is fit.
+    """
+    background = np.empty_like(values)
+    for i, spectrum in enumerate(values):
+        valid = (freq_abs > 0) & np.isfinite(spectrum) & (spectrum > 0)
+        if valid.sum() > 3:
+            slope, intercept = np.polyfit(np.log(freq_abs[valid]), np.log(spectrum[valid]), 1)
+            background[i] = np.exp(slope * np.log(freq_abs + 1e-10) + intercept)
+        else:
+            background[i] = np.nanmean(spectrum)
     return background
 
 
-def _fit_polynomial_background(data, wn_coord, freq_coord, degree, freq_ax, nzero, freq_dim, wn_dim):
-    """Fit 2D polynomial to log-spectrum."""
-    from scipy import optimize
+def _fit_hybrid_background(values, wn_coord, freq_abs, poly_degree):
+    """Fit a polynomial at very low frequency and blend it into the spectrum.
 
-    # Create meshgrid
-    if freq_ax == 0:
-        # data is (frequency, wavenumber)
-        freq_mesh, wn_mesh = np.meshgrid(freq_coord, wn_coord, indexing='ij')
-    else:
-        # data is (wavenumber, frequency)
-        wn_mesh, freq_mesh = np.meshgrid(wn_coord, freq_coord, indexing='ij')
+    Parameters
+    ----------
+    values : numpy.ndarray
+        Smoothed spectrum with dimensions (wavenumber, frequency).
+    wn_coord : numpy.ndarray
+        The wavenumbers.
+    freq_abs : numpy.ndarray
+        The absolute values of the frequencies, in cycles per day.
+    poly_degree : int
+        Degree of the polynomial; at most degree 2 is used.
 
-    # Use absolute frequency for fitting (symmetric about zero)
-    freq_abs = np.abs(freq_mesh)
-
-    # Exclude zero frequency and any NaN/inf values
-    valid_mask = (freq_abs > 0) & np.isfinite(data.values) & (data.values > 0)
-
-    # Take log of spectrum for fitting (red noise is linear in log space)
-    log_data = np.log(data.values)
-
-    # Prepare data for fitting
-    freq_fit = freq_abs[valid_mask].flatten()
-    wn_fit = wn_mesh[valid_mask].flatten()
-    log_power_fit = log_data[valid_mask].flatten()
-
-    # Normalize coordinates for better numerical stability
-    freq_scale = np.max(freq_abs)
-    wn_scale = np.max(np.abs(wn_mesh))
-    freq_norm = freq_fit / freq_scale
-    wn_norm = wn_fit / wn_scale
-
-    # Build design matrix for polynomial fit
-    # Fit: log(P) = c00 + c10*k + c01*f + c20*k^2 + c11*k*f + c02*f^2 + ...
-    n_terms = (degree + 1) * (degree + 2) // 2  # Number of terms in 2D polynomial
-    X = np.zeros((len(freq_norm), n_terms))
-
-    term_idx = 0
-    for total_degree in range(degree + 1):
-        for k_deg in range(total_degree + 1):
-            f_deg = total_degree - k_deg
-            X[:, term_idx] = (wn_norm ** k_deg) * (freq_norm ** f_deg)
-            term_idx += 1
-
-    # Solve least squares: X * coeffs = log_power
-    coeffs, residuals, rank, s = np.linalg.lstsq(X, log_power_fit, rcond=None)
-
-    # Evaluate polynomial on full grid
-    X_full = np.zeros((freq_abs.size, n_terms))
-    freq_norm_full = (freq_abs / freq_scale).flatten()
-    wn_norm_full = (wn_mesh / wn_scale).flatten()
-
-    term_idx = 0
-    for total_degree in range(degree + 1):
-        for k_deg in range(total_degree + 1):
-            f_deg = total_degree - k_deg
-            X_full[:, term_idx] = (wn_norm_full ** k_deg) * (freq_norm_full ** f_deg)
-            term_idx += 1
-
-    log_background = (X_full @ coeffs).reshape(data.shape)
-    background = np.exp(log_background)
-
-    # Set zero frequency to NaN (will be handled by normalization later)
-    if freq_ax == 0:
-        background[nzero, :] = np.nan
-    else:
-        background[:, nzero] = np.nan
-
-    return xr.DataArray(background, dims=data.dims, coords=data.coords)
-
-
-def _fit_rednoise_background(data, wn_coord, freq_coord, freq_ax, nzero, freq_dim, wn_dim):
-    """Fit red-noise model: P(k,f) = A(k) / (1 + (f/f0(k))^beta)."""
-    # This is a simplified version - fit frequency spectrum for each wavenumber
-
-    if freq_ax == 0:
-        # data is (frequency, wavenumber)
-        background = np.zeros_like(data.values)
-
-        for k_idx in range(len(wn_coord)):
-            freq_spectrum = data.values[:, k_idx]
-            valid_mask = (np.abs(freq_coord) > 0) & np.isfinite(freq_spectrum) & (freq_spectrum > 0)
-
-            if np.sum(valid_mask) > 3:
-                # Fit simple power law: P ~ f^(-beta)
-                freq_valid = np.abs(freq_coord[valid_mask])
-                power_valid = freq_spectrum[valid_mask]
-
-                # Log-linear fit
-                log_f = np.log(freq_valid)
-                log_p = np.log(power_valid)
-                coeffs = np.polyfit(log_f, log_p, 1)  # Linear in log space
-
-                # Evaluate on full frequency range (excluding zero)
-                log_bg = coeffs[0] * np.log(np.abs(freq_coord) + 1e-10) + coeffs[1]
-                background[:, k_idx] = np.exp(log_bg)
-            else:
-                background[:, k_idx] = np.nanmean(freq_spectrum)
-
-            background[nzero, k_idx] = np.nan
-    else:
-        # data is (wavenumber, frequency)
-        background = np.zeros_like(data.values)
-
-        for k_idx in range(len(wn_coord)):
-            freq_spectrum = data.values[k_idx, :]
-            valid_mask = (np.abs(freq_coord) > 0) & np.isfinite(freq_spectrum) & (freq_spectrum > 0)
-
-            if np.sum(valid_mask) > 3:
-                freq_valid = np.abs(freq_coord[valid_mask])
-                power_valid = freq_spectrum[valid_mask]
-
-                log_f = np.log(freq_valid)
-                log_p = np.log(power_valid)
-                coeffs = np.polyfit(log_f, log_p, 1)
-
-                log_bg = coeffs[0] * np.log(np.abs(freq_coord) + 1e-10) + coeffs[1]
-                background[k_idx, :] = np.exp(log_bg)
-            else:
-                background[k_idx, :] = np.nanmean(freq_spectrum)
-
-            background[k_idx, nzero] = np.nan
-
-    return xr.DataArray(background, dims=data.dims, coords=data.coords)
-
-
-def _fit_hybrid_background(smoothed, original, wn_coord, freq_coord, poly_degree,
-                           freq_ax, nzero, freq_dim, wn_dim):
-    """Hybrid: extrapolate from smoothed background at very low freq, use smoothing elsewhere."""
+    Returns
+    -------
+    numpy.ndarray
+        The polynomial fit at frequencies up to 0.05 cycles per day, changing
+        over to `values` by about 0.08 cycles per day. If fewer than 10 values
+        are available for the fit, a copy of `values`.
+    """
     # Only fit to very low frequencies to avoid polynomial extrapolation issues
-    # Transition frequency (cpd) - use polynomial only below this
     f_fit_max = 0.05  # Only fit polynomial to frequencies below 0.05 cpd
     f_transition = 0.08  # Blend to pure smoothing by 0.08 cpd
 
-    # Fit polynomial ONLY to low-frequency portion of the smoothed spectrum
-    freq_abs = np.abs(freq_coord)
-
-    # Create a modified smoothed spectrum where we only fit low frequencies
-    low_freq_mask = freq_abs <= f_fit_max
-
-    # For polynomial fitting, we'll fit only to the low-frequency region
-    # but evaluate on all frequencies
-    if freq_ax == 0:
-        # data is (frequency, wavenumber)
-        freq_mesh, wn_mesh = np.meshgrid(freq_coord, wn_coord, indexing='ij')
-    else:
-        # data is (wavenumber, frequency)
-        wn_mesh, freq_mesh = np.meshgrid(wn_coord, freq_coord, indexing='ij')
-
-    freq_abs_mesh = np.abs(freq_mesh)
-
-    # Build constraint: polynomial should match smoothed background at f_fit_max
-    # Simple approach: fit polynomial to smoothed values at low freq
-    valid_mask = (freq_abs_mesh > 0) & (freq_abs_mesh <= f_fit_max) & np.isfinite(smoothed.values) & (smoothed.values > 0)
-
-    if np.sum(valid_mask) < 10:
+    wn_mesh, freq_mesh = np.meshgrid(wn_coord, freq_abs, indexing="ij")
+    valid = (freq_mesh > 0) & (freq_mesh <= f_fit_max) & np.isfinite(values) & (values > 0)
+    if valid.sum() < 10:
         # Not enough points, just return smoothed
-        return smoothed
-
-    log_data = np.log(smoothed.values)
-
-    freq_fit = freq_abs_mesh[valid_mask].flatten()
-    wn_fit = wn_mesh[valid_mask].flatten()
-    log_power_fit = log_data[valid_mask].flatten()
-
-    # Normalize
-    freq_scale = f_fit_max
-    wn_scale = np.max(np.abs(wn_mesh))
-    freq_norm = freq_fit / freq_scale
-    wn_norm = wn_fit / wn_scale
+        return values.copy()
 
     # Use simpler polynomial (degree 2 or less) to avoid overfitting
-    fit_degree = min(poly_degree, 2)
-    n_terms = (fit_degree + 1) * (fit_degree + 2) // 2
-    X = np.zeros((len(freq_norm), n_terms))
+    poly_bg = _fit_log_polynomial(
+        values, wn_mesh / np.max(np.abs(wn_coord)), freq_mesh / f_fit_max, valid, min(poly_degree, 2)
+    )
 
-    term_idx = 0
-    for total_degree in range(fit_degree + 1):
-        for k_deg in range(total_degree + 1):
-            f_deg = total_degree - k_deg
-            X[:, term_idx] = (wn_norm ** k_deg) * (freq_norm ** f_deg)
-            term_idx += 1
-
-    coeffs, residuals, rank, s = np.linalg.lstsq(X, log_power_fit, rcond=None)
-
-    # Evaluate polynomial on full grid
-    X_full = np.zeros((freq_abs_mesh.size, n_terms))
-    freq_norm_full = (freq_abs_mesh / freq_scale).flatten()
-    wn_norm_full = (wn_mesh / wn_scale).flatten()
-
-    term_idx = 0
-    for total_degree in range(fit_degree + 1):
-        for k_deg in range(total_degree + 1):
-            f_deg = total_degree - k_deg
-            X_full[:, term_idx] = (wn_norm_full ** k_deg) * (freq_norm_full ** f_deg)
-            term_idx += 1
-
-    log_poly_bg = (X_full @ coeffs).reshape(smoothed.shape)
-    poly_bg = np.exp(log_poly_bg)
-
-    # Blend polynomial and smoothed backgrounds
-    # Use polynomial at very low freq, transition to smoothed
-    weights = (freq_abs_mesh - f_fit_max) / (f_transition - f_fit_max)
-    weights = np.clip(weights, 0, 1)
-
-    # Smooth the weights to avoid sharp transitions
-    from scipy.ndimage import gaussian_filter1d
-    if freq_ax == 0:
-        weights = gaussian_filter1d(weights, sigma=2, axis=0)
-    else:
-        weights = gaussian_filter1d(weights, sigma=2, axis=1)
-
-    background = (1 - weights) * poly_bg + weights * smoothed.values
-
-    # Set zero frequency to NaN
-    if freq_ax == 0:
-        background[nzero, :] = np.nan
-    else:
-        background[:, nzero] = np.nan
-
-    return xr.DataArray(background, dims=smoothed.dims, coords=smoothed.coords)
-
-
-# def smooth_gaussian(data, sigma=1, freq_ax=None, freq_name=None):
-#     '''smoothing using a gaussian filter (from Isla)'''
-#     # fill in k=0 with the average of adjacent values for the purposes of smoothing
-#     datfill = (data.sel(k=-1).values + data.sel(k=1))/2.
-#     dat = data.where( dat.k != 0, datfill )
-#     # drop w=0
-#     dat = dat.where( dat.w !=0, drop=True)
-#     dat_smooth = gaussian_filter(dat, sigma=sigma)
-#     dat_smooth = xr.DataArray(dat_smooth, coords=dat.coords, dims=dat.dims)
-#     return dat_smooth
+    # Blend: polynomial at very low freq, transition to smoothed; the weights are
+    # smoothed in frequency to avoid sharp transitions
+    weights = np.clip((freq_mesh - f_fit_max) / (f_transition - f_fit_max), 0, 1)
+    weights = gaussian_filter1d(weights, sigma=2, axis=-1)
+    return (1 - weights) * poly_bg + weights * values
 
 
 def resolveWavesHayashi(varfft: xr.DataArray, nDayWin: int, spd: int) -> xr.DataArray:
-    """This is a direct translation from the NCL routine to python/xarray.
-    input:
-        varfft : expected to have rightmost dimensions of wavenumber and frequency.
-        varfft : expected to be an xarray DataArray with coordinate variables.
-        nDayWin : integer that is the length of the segments in days.
-        spd : the sampling frequency in `timesteps` per day (I think).
+    """Convert a space-time Fourier transform to power ordered by propagation direction.
 
-    returns:
-        a DataArray that is reordered to have correct westward & eastward propagation.
+    This is a translation of the reordering in NCL's ``wkSpaceTime``, after
+    Hayashi (1971).
 
+    Parameters
+    ----------
+    varfft : xarray.DataArray
+        Complex Fourier coefficients of a real field, in the order returned by
+        ``numpy.fft``, for example from ``numpy.fft.fft2`` over longitude and
+        time. The last two dimensions must be ``wavenumber`` and ``frequency``,
+        in that order, and every dimension needs a coordinate.
+    nDayWin : int
+        Length in days of the segment that was transformed.
+    spd : int
+        Samples per day. Not used, because the number of frequencies is taken
+        from `varfft`; kept so that existing calls still work.
+
+    Returns
+    -------
+    xarray.DataArray
+        The power, ``abs(varfft)**2``, with the dimensions of `varfft`. The
+        ``wavenumber`` coordinate runs from -M//2 to M//2, where M is the
+        number of wavenumbers of `varfft`, and the ``frequency`` coordinate, in
+        cycles per day, from -N//2 to N//2 cycles per segment, where N is the
+        number of frequencies of `varfft`. When M or N is even, that dimension
+        is one longer than in `varfft`, because the Nyquist value is at both
+        ends.
+
+    Raises
+    ------
+    ValueError
+        If `varfft` does not have exactly one coordinate for each dimension.
+
+    Notes
+    -----
+    In the result, eastward waves have wavenumber and frequency of the same
+    sign, and westward waves have opposite signs. The result is symmetric
+    about the origin.
+
+    ``numpy.fft`` places a wave exp(i(kx + wt)), which propagates westward for
+    positive k and w, at positive wavenumber and frequency. The wavenumber of
+    the transform is therefore not the eastward or westward wavenumber, and
+    ``numpy.fft.fftshift`` does not give the propagation direction.
+
+    Only the non-negative wavenumbers of `varfft` are read; the others are
+    redundant for a real field.
+
+    References
+    ----------
+    Hayashi, Y., 1971: A generalized method of resolving disturbances into
+    progressive and retrogressive waves by space Fourier and time
+    cross-spectral analyses. J. Meteor. Soc. Japan, 49, 125-128.
     """
     # -------------------------------------------------------------
     # Special reordering to resolve the Progressive and Retrogressive waves
@@ -739,101 +775,107 @@ def resolveWavesHayashi(varfft: xr.DataArray, nDayWin: int, spd: int) -> xr.Data
 
     # local variables : dimvf, numlon, N, varspacetime, pee, wave, freq
 
-    logging.debug(f"[Hayashi] nDayWin: {nDayWin}, spd: {spd}")
+    logger.debug(f"[Hayashi] nDayWin: {nDayWin}, spd: {spd}")
     dimnames = varfft.dims
-    dimvf = varfft.shape
     mlon = len(varfft["wavenumber"])  # number of longitudes = numer of wavenumbers
-    N = len(varfft["frequency"])
-    k_dim_index = dimnames.index("wavenumber")
-    f_dim_index = dimnames.index("frequency")
-    logging.info(
-        f"[Hayashi] input dims is {dimnames}, {dimvf} || Input dtype: {varfft.dtype = }"
-    )
-    logging.info(f"[Hayashi] input coords is {varfft.coords}")
-    logging.debug(
-        f"[Hayashi] wavenumber axis is {k_dim_index}, frequency axis is {f_dim_index}"
-    )
+    logger.debug(f"[Hayashi] input dims is {dimnames}, {varfft.shape}, dtype {varfft.dtype}")
     if len(dimnames) != len(varfft.coords):
-        logging.error("The size of varfft.coords is incorrect.")
+        logger.error("The size of varfft.coords is incorrect.")
         raise ValueError("STOP")
 
-    nshape = list(dimvf)
-    # wavenumbers -mlon//2 ... mlon//2: mlon+1 values if mlon is even (the Nyquist
-    # wavenumber appears at both ends), mlon values if it is odd (no Nyquist).
-    nshape[k_dim_index] = 2 * (mlon // 2) + 1
-    nshape[f_dim_index] += 1
-    logging.debug(f"[Hayashi] The nshape ends up being {nshape}")
     # this is a reordering, use Ellipsis to allow arbitrary number of dimensions,
     # but we insist that the wavenumber and frequency dims are rightmost.
-    # we will fill the new array in increasing order (arbitrary choice)
-    varspacetime = np.full(nshape, np.nan, dtype=type(varfft))
-    # first two are the negative wavenumbers (westward),
-    # second two are the positive wavenumbers (eastward)
-    logging.debug(
-        f"[Hayashi] Assign values into array. Notable numbers: mlon//2={mlon//2}, N//2={N//2}"
-    )
-    varspacetime[..., 0 : mlon // 2, 0 : N // 2] = varfft[
-        ..., mlon // 2 : 0 : -1, N // 2 :
-    ]  # neg.k, pos.w
-    varspacetime[..., 0 : mlon // 2, N // 2 :] = varfft[
-        ..., mlon // 2 : 0 : -1, 0 : N // 2 + 1
-    ]  # neg.k,
-    varspacetime[..., mlon // 2 :, 0 : N // 2 + 1] = varfft[
-        ..., 0 : mlon // 2 + 1, N // 2 :: -1
-    ]  # assign eastward & neg.freq.
-    varspacetime[..., mlon // 2 :, N // 2 + 1 :] = varfft[
-        ..., 0 : mlon // 2 + 1, -1 : N // 2 - 1 : -1
-    ]  # assign eastward & pos.freq.
-    logging.debug(f"[Hayashi] Shape after reordering: {varspacetime.shape}")
-    logging.debug(f"[Hayashi] Sum after reordering: {varspacetime.sum()}")
-    #  Create the real power spectrum pee = sqrt(real^2+imag^2)^2
-    logging.debug(
-        f"[Hayashi] calculate power by absolute value (i.e. sqrt(real**2 + imag**2))and squaring."
-    )
-    pee = (np.abs(varspacetime)) ** 2
-    logging.debug(
-        f"[Hayashi] sum of pee {pee.sum()}. Type of pee: {type(pee)} Dtype: {pee.dtype}"
-    )
-    logging.debug(f"[Hayashi] put into DataArray")
+    # Create the real power spectrum pee = sqrt(real^2+imag^2)^2;
+    # only the non-negative fft wavenumbers are needed.
+    pee = np.abs(varfft.values[..., : mlon // 2 + 1, :]) ** 2
+    pee, wave, nfreq = _hayashi_reorder(pee)
     # add meta data for use upon return
-    wave = np.arange(-(mlon // 2), (mlon // 2) + 1, 1, dtype=int)
-    freq = (
-        np.linspace(-1 * nDayWin * spd / 2, nDayWin * spd / 2, (nDayWin * spd) + 1)
-        / nDayWin
-    )
-
-    logging.debug(f"[Hayashi] freq size is {freq.shape}.")
     odims = list(dimnames)
     odims[-2] = "wavenumber"
     odims[-1] = "frequency"
-    ocoords = {}
-    for c in varfft.coords:
-        logging.debug(f"[hayashi] working on coordinate {c}")
-        if (c != "wavenumber") and (c != "frequency"):
-            ocoords[c] = varfft[c]
-        elif c == "wavenumber":
-            ocoords["wavenumber"] = wave
-        elif c == "frequency":
-            ocoords["frequency"] = freq
-    pee = xr.DataArray(pee, dims=odims, coords=ocoords)
-    z = pee.copy()
-    z.loc[{"frequency": 0}] = np.nan
-    logging.debug(f"[Hayashi] Sum at the end (removing zero freq): {z.sum().item()}")
-    return pee
+    ocoords = {c: varfft[c] for c in varfft.coords if c not in ("wavenumber", "frequency")}
+    ocoords["wavenumber"] = wave
+    ocoords["frequency"] = nfreq / nDayWin
+    return xr.DataArray(pee, dims=odims, coords=ocoords)
+
+
+def _hayashi_reorder(power):
+    """Reorder power from fft order to propagation direction.
+
+    Parameters
+    ----------
+    power : numpy.ndarray
+        Power (real), in ``numpy.fft`` order. The two last axes are the
+        wavenumber, with the non-negative wavenumbers 0 to M//2 only (as from
+        ``rfft``, or the first M//2 + 1 of ``fft``), and the frequency, with
+        all N frequencies.
+
+    Returns
+    -------
+    power : numpy.ndarray
+        The reordered power, with wavenumbers -M//2 to M//2 and frequencies
+        -N//2 to N//2 on the two last axes. For an even M or N the Nyquist
+        value is at both ends; for an odd one there is no Nyquist value.
+    wavenumber : numpy.ndarray
+        The wavenumbers, -M//2 to M//2.
+    frequency : numpy.ndarray
+        The frequencies, -N//2 to N//2, in cycles per segment.
+
+    See Also
+    --------
+    resolveWavesHayashi : describes the convention.
+    """
+    kmax = power.shape[-2] - 1
+    N = power.shape[-1]
+    nfreq = np.arange(-(N // 2), N // 2 + 1)
+    # negative wavenumbers (westward for positive frequency): fft (k, w) -> (-k, w)
+    west = power[..., kmax:0:-1, :][..., nfreq % N]
+    # positive wavenumbers (eastward for positive frequency): fft (k, -w) -> (k, w)
+    east = power[..., (-nfreq) % N]
+    return np.concatenate([west, east], axis=-2), np.arange(-kmax, kmax + 1), nfreq
 
 
 def split_hann_taper(series_length, fraction):
-    """Implements `split cosine bell` taper of length `series_length`
-       where only fraction of points are tapered (combined on both ends).
+    """Weights of a split cosine bell (Hann) taper.
 
-    This returns a function that tapers to zero on the ends. To taper to the mean of a series X:
-    XTAPER = (X - X.mean())*series_taper + X.mean()
+    Parameters
+    ----------
+    series_length : int
+        Number of points in the series to taper.
+    fraction : float
+        Fraction of the series to taper, half of it at each end. With 0 there
+        is no taper, and with 1.0 the taper is a full Hann window.
+
+    Returns
+    -------
+    numpy.ndarray
+        Weights of length `series_length`. They rise from 0 at each end to 1,
+        and are 1 over the untapered middle of the series.
+
+    Notes
+    -----
+    The two ends are the two halves of ``numpy.hanning(n)``, where n is
+    ``fraction * series_length`` rounded to an integer. If fewer than two
+    points would be tapered, all weights are 1.
+
+    The weights taper a series to zero. To taper a series ``X`` to its mean,
+    use ``(X - X.mean()) * weights + X.mean()``.
+
+    NCL's ``taper`` is also a split cosine bell, but its weights differ
+    slightly from these.
+
+    Examples
+    --------
+    >>> split_hann_taper(10, 0.4)
+    array([0.  , 0.75, 1.  , 1.  , 1.  , 1.  , 1.  , 1.  , 0.75, 0.  ])
     """
     npts = int(np.rint(fraction * series_length))  # total size of taper
-    taper = np.hanning(npts)
+    half = npts // 2  # points tapered at each end
     series_taper = np.ones(series_length)
-    series_taper[0 : npts // 2 + 1] = taper[0 : npts // 2 + 1]
-    series_taper[-npts // 2 + 1 :] = taper[npts // 2 + 1 :]
+    if half:  # fraction of 0 (or less than 2 points) is no taper
+        taper = np.hanning(npts)
+        series_taper[:half] = taper[:half]
+        series_taper[-half:] = taper[-half:]
     return series_taper
 
 
@@ -850,62 +892,158 @@ def spacetime_power(
     lon_taper=None,
     time_taper=0.1,
 ):
-    """Perform space-time spectral decomposition and return power spectrum following Wheeler-Kiladis approach.
+    """Wavenumber-frequency power spectrum, following Wheeler and Kiladis (1999).
 
-    data: an xarray DataArray to be analyzed; needs to have (time, lat, lon) dimensions.
-    segsize: integer denoting the size of time samples that will be decomposed (typically about 96)
-    noverlap: integer denoting the number of days of overlap from one segment to the next
-    spd: sampling rate, in "samples per day" (e.g. daily=1, 6-houry=4)
+    The data is divided into overlapping segments in time. Each segment is
+    Fourier transformed in longitude and time at every latitude, and the power
+    is averaged over the segments and combined over the latitudes. The method
+    follows NCL's ``wkSpaceTime``.
 
-    latitude_bounds: a tuple of (southern_extent, northern_extent) to reduce data size.
+    Parameters
+    ----------
+    data : xarray.DataArray
+        Data with dimensions named ``time``, ``lat`` and ``lon``, in any order.
+        It must be evenly sampled in time (the time coordinate is not used),
+        have no missing values, and be in memory.
+    segsize : int, default 96
+        Length of each segment, in days.
+    noverlap : int, default 60
+        Overlap between one segment and the next, in days. It must be less
+        than `segsize`.
+    spd : int, default 1
+        Sampling rate of `data`, in samples per day (1 for daily data, 4 for
+        6-hourly data).
+    latitude_bounds : pair of float, optional
+        ``(south, north)``. Only the latitudes between them, inclusive, are
+        used. The default is to use all latitudes.
+    dosymmetries : bool, default False
+        If True, return the spectra of the parts of the data that are
+        symmetric and antisymmetric about the equator, along a ``component``
+        dimension. The latitudes used must be symmetric about the equator.
+    rmvLowFrq : bool, default False
+        If True, remove periods longer than one segment (frequencies lower
+        than ``1 / segsize`` cycles per day) from the whole record before it
+        is divided into segments.
+    lataggreg : {'sum', 'mean'}, default 'sum'
+        How to combine the spectra of the latitudes. NCL uses the sum; the
+        mean does not depend on the number of latitudes.
+    regional : bool, default False
+        If True, the data covers only part of a latitude circle (120 degrees
+        of longitude, for example). The data is treated as a global field that
+        is zero outside the domain: it is zero-padded in longitude to the full
+        circle before the transform, so that the wavenumber coordinate is the
+        planetary wavenumber, as for global data. With ``lon_taper=1.0`` this
+        is the localized spectrum of Dias et al. (2013) and Dias and Kiladis
+        (2014). The resolution is still 360 / (extent in degrees) wavenumbers
+        (3 for 120 degrees), so neighbouring wavenumbers are not independent.
+        The longitudes must be evenly spaced, in degrees, with a spacing that
+        divides 360. With the default, the data is taken to span the full
+        circle, and the wavenumber coordinate counts cycles per domain.
+    lon_taper : float, optional
+        Fraction of the longitude points to taper toward zero with a split
+        cosine bell, half at each end; 1.0 is a full Hann window. A regional
+        domain is not periodic in longitude, and tapering reduces the leakage
+        across wavenumbers that results. Tapering lowers the total power. The
+        default is no taper.
+    time_taper : float, default 0.1
+        Fraction of each segment to taper in time with a split cosine bell,
+        half at each end. The default follows NCL. 1.0 is a full Hann window,
+        as used together with ``lon_taper=1.0`` by Dias and Kiladis (2014).
 
-    dosymmetries: if True, follow NCL convention of putting symmetric component in SH, antisymmetric in NH
-                  If True, the function returns a DataArray with a `component` dimension.
+    Returns
+    -------
+    xarray.DataArray
+        The power, with dimensions (``wavenumber``, ``frequency``), or
+        (``component``, ``wavenumber``, ``frequency``) if `dosymmetries` is
+        True; ``component`` is then 'symmetric' or 'antisymmetric'.
 
-    rmvLowFrq: if True, remove frequencies < 1/segsize (cycles per day; periods longer than one segment) from data.
+        ``wavenumber`` runs from -M//2 to M//2, where M is the number of
+        longitudes (of the full circle, if `regional` is True). ``frequency``
+        is in cycles per day and runs from ``-spd / 2`` to ``spd / 2`` in steps
+        of ``1 / segsize``. Eastward waves have wavenumber and frequency of the
+        same sign, and the spectrum is symmetric about the origin.
 
-    lataggreg: latitude aggregation, function to aggregate spectra at latitudes. NCL uses 'sum', but 'mean' is probably better.
-
-    regional: if True, data covers only part of a latitude circle (e.g. 120 degrees of longitude).
-              The data is treated as a global field that is zero outside the domain: it is
-              zero-padded in longitude to the full circle before the transform, so the returned
-              wavenumber coordinate is integer planetary wavenumber, as for global data. This is
-              the localized spectrum of Dias et al. (2013, doi:10.1002/grl.50308) and Dias and
-              Kiladis (2014, doi:10.1002/2014GL061476) when combined with lon_taper=1.0. The
-              resolution is still 360/extent wavenumbers (3 for 120 degrees), so neighbouring
-              wavenumbers are not independent. Needs evenly spaced longitudes in degrees whose
-              spacing divides 360. With the default (False) the data is taken to span the full
-              circle, and the wavenumber coordinate counts cycles per domain.
-
-    lon_taper: fraction of the longitude points to taper toward zero with a split cosine bell,
-               half at each end (1.0 is a full Hann window). A regional domain is not periodic
-               in longitude, and tapering reduces the resulting leakage across wavenumbers.
-               Default (None) is no taper. Tapering lowers the total power.
-
-    time_taper: fraction of each time segment tapered with a split cosine bell. The default
-                (0.1) follows NCL; 1.0 is a full Hann window, as used with lon_taper=1.0 for
-                the regional spectra of Dias and Kiladis (2014, doi:10.1002/2014GL061476).
-
-    Method
+    Raises
     ------
-        1. Subsample in latitude if latitude_bounds is specified.
-        2. Detrend the data (but keeps the mean value, as in NCL)
-        3. High-pass filter if rmvLowFrq is True
-        4. Construct symmetric/antisymmetric array if dosymmetries is True.
-        5. Construct overlapping window view of data.
-        6. Detrend the segments (strange enough, removing mean).
-        7. Apply taper in time dimension of windows (aka segments).
-        8. Fourier transform
-        9. Apply Hayashi reordering to get propagation direction & convert to power.
-       10. return DataArray with power.
+    ValueError
+        If the data has missing values or fewer time steps than one segment,
+        if `noverlap` is not less than `segsize`, if no latitude lies within
+        `latitude_bounds`, if `lataggreg` is not 'sum' or 'mean', or if
+        `regional` is True and the longitudes are not as described above.
+
+    See Also
+    --------
+    smooth_wavefreq : estimate the background from the result.
+    genDispersionCurves : dispersion curves to draw on the spectrum.
 
     Notes
     -----
-        Upon returning power, this should be comparable to "raw" spectra.
-        Next step would be be to smooth with `smooth_wavefreq`,
-        and divide raw spectra by smooth background to obtain "significant" spectral power.
+    The steps are:
 
+    1. Select the latitudes within `latitude_bounds`.
+    2. If `rmvLowFrq` is True, remove the linear trend of the whole record
+       (keeping its mean, as NCL does) and then the low frequencies, with
+       `rmvAnnualCycle`.
+    3. If `dosymmetries` is True, replace the data by its symmetric and
+       antisymmetric parts, with `decompose2SymAsym`.
+    4. For each segment: remove its mean and linear trend, taper it in time
+       (and in longitude, if `lon_taper` is given), Fourier transform it in
+       longitude and time, and take the squared magnitude.
+    5. Average the power over the segments.
+    6. Reorder the power by propagation direction, after Hayashi (1971); see
+       `resolveWavesHayashi`.
+    7. Combine the latitudes with `lataggreg`. With `dosymmetries`, the
+       southern latitudes give the symmetric component and the northern ones
+       the antisymmetric component, each multiplied by 2 because it comes from
+       one hemisphere.
+
+    The transform is divided by the number of longitudes and by the number of
+    time steps in a segment. The power summed over all wavenumbers and
+    frequencies of the transform is then the mean square of the tapered
+    segments. In the result, the Nyquist wavenumber and the Nyquist frequency
+    each appear at both ends of their dimension when the number of longitudes
+    or of time steps per segment is even.
+
+    The result is the "raw" spectrum. The usual next step is to estimate a
+    smooth background from it and divide the raw spectrum by the background.
+
+    References
+    ----------
+    Wheeler, M., and G. N. Kiladis, 1999: Convectively coupled equatorial
+    waves: Analysis of clouds and temperature in the wavenumber-frequency
+    domain. J. Atmos. Sci., 56, 374-399.
+
+    Hayashi, Y., 1971: A generalized method of resolving disturbances into
+    progressive and retrogressive waves by space Fourier and time
+    cross-spectral analyses. J. Meteor. Soc. Japan, 49, 125-128.
+
+    Dias, J., S. Leroux, S. N. Tulich, and G. N. Kiladis, 2013: How systematic
+    is organized tropical convection within the MJO? Geophys. Res. Lett., 40,
+    1420-1425, doi:10.1002/grl.50308.
+
+    Dias, J., and G. N. Kiladis, 2014: Influence of the basic state zonal flow
+    on convectively coupled equatorial waves. Geophys. Res. Lett., 41,
+    6904-6913, doi:10.1002/2014GL061476.
+
+    Examples
+    --------
+    Twice-daily data, with the symmetric and antisymmetric spectra normalized
+    by a smoothed background:
+
+    >>> power = spacetime_power(
+    ...     olr, segsize=96, noverlap=60, spd=2, latitude_bounds=(-15, 15),
+    ...     dosymmetries=True, rmvLowFrq=True,
+    ... )
+    >>> background = smooth_wavefreq(power.mean("component"), nsmooth=50, freq_name="frequency")
+    >>> symmetric = (power / background).sel(component="symmetric")
     """
+
+    # everything below works on (time, lat, lon), by axis number
+    data = data.transpose("time", "lat", "lon")
+    if data.isnull().any():
+        raise ValueError(
+            "spacetime_power cannot handle missing values; fill or interpolate them first."
+        )
 
     # convert from days to time steps
     segsize = spd*segsize
@@ -926,249 +1064,188 @@ def spacetime_power(
             )
 
     if latitude_bounds is not None:
-        assert isinstance(latitude_bounds, tuple)
-        data = data.sel(
-            lat=slice(*latitude_bounds)
-        )  # CAUTION: is this a mutable argument?
-        logging.info(f"Data reduced by latitude bounds. Size is {data.sizes}")
-        slat = latitude_bounds[0]
-        nlat = latitude_bounds[1]
-    else:
-        slat = data["lat"].min().item()
-        nlat = data["lat"].max().item()
+        slat, nlat = sorted(latitude_bounds)
+        # sort so the slice also works for latitudes ordered north to south
+        data = data.sortby("lat").sel(lat=slice(slat, nlat))
+        if data.sizes["lat"] == 0:
+            raise ValueError(f"No latitudes between {slat} and {nlat}.")
+        logger.info(f"Data reduced by latitude bounds. Size is {data.sizes}")
 
     # "Remove dominant signals"
 
-    # "detrend" the data, including removing the mean (uses scipy.signal.detrend):
-    #  --> ncl version keeps the mean:
-    xmean = data.mean(dim="time")
-    xdetr = detrend(data.values, axis=0, type="linear")
-    xdetr = xr.DataArray(xdetr, dims=data.dims, coords=data.coords)
-    xdetr += xmean  # put the mean back in
-    # --> Tested and confirmed that this approach gives same answer as NCL
-
-    # field testing it: pass
-    # if not(hasattr(xdetr, "name")) or (not isinstance(xdetr.name, str) ):
-    #     xdetr.name = "detrended"
-    # xdetr.to_netcdf("/Users/brianpm/Documents/pout_0_detrend.nc")
-
     # filter low-frequencies
     if rmvLowFrq:
+        # "detrend" the data (uses scipy.signal.detrend), but keep the mean, as NCL does.
+        # Only needed for the filter: without it, the linear detrend of each segment
+        # (below) removes any linear trend anyway.
+        xmean = data.mean(dim="time")
+        xdetr = detrend(data.values, axis=0, type="linear")
+        xdetr = xr.DataArray(xdetr, dims=data.dims, coords=data.coords)
+        xdetr += xmean  # put the mean back in
+        # --> Tested and confirmed that this approach gives same answer as NCL
         # segsize is in time steps here, so this is 1 / (segment length in days)
         data = rmvAnnualCycle(xdetr, spd, spd / segsize)
-    # --> Tested and confirmed that this function gives same answer as NCL
-    # testing: pass -- indistinguisable from file produced by NCL
-    # data.name = "filtered"
-    # data.to_netcdf("/Users/brianpm/Documents/pout_1_filtered.nc")
+        # --> Tested and confirmed that this function gives same answer as NCL
 
-    # NOTE: we have altered "data" to be detrended & filtered at this point
-
-    dimsizes = data.sizes  # dict
-    lon_size = dimsizes["lon"]
-    lat_size = dimsizes["lat"]
-    lat_dim = data.dims.index("lat")
+    lon_size = data.sizes["lon"]
     if dosymmetries:
         data = decompose2SymAsym(data)
     # testing: pass -- Gets the same result as NCL.
-    logging.debug(
-        f"[spacetime_power] data shape after removing low frequencies: {data.shape}"
-    )
-    logging.debug(
-        f"[spacetime_power] variance of data before windowing: {np.var(data).item()}"
-    )
 
-    # 2. Windowing with the xarray "rolling" operation, and then limit overlap with `construct` to produce a new dataArray.
-    # WK99 recommend "2-month" overlap
-    # Shape of x_win: (_, lat, lon, segments: spd*segsize)
-    x_roll = data.rolling(time=segsize, min_periods=segsize)  # WK99 use 96-day window
-    assert (
-        segsize - noverlap > 0
-    ), f"Error, inconsistent specification of segsize and noverlap results in stride of {segsize-noverlap}, but must be > 0."
-    x_win = x_roll.construct("segments")
-    x_win = x_win.isel(time=slice(segsize - 1, None, segsize - noverlap))
+    # 2. Overlapping segments. WK99 use 96-day segments and recommend "2-month" overlap.
+    stride = segsize - noverlap
+    if stride <= 0:
+        raise ValueError(
+            f"Inconsistent segsize and noverlap: the stride is {stride} time steps, but must be > 0."
+        )
+    starts = range(0, data.sizes["time"] - segsize + 1, stride)
+    if len(starts) == 0:
+        raise ValueError(
+            f"The data has {data.sizes['time']} time steps, fewer than one segment ({segsize})."
+        )
+    logger.debug(f"[spacetime_power] {len(starts)} segments of {segsize} time steps")
 
-    logging.debug(f"[spacetime_power] x_win shape is {x_win.shape}")
-    # Additional detrend for each segment:
-    if np.logical_not(np.any(np.isnan(x_win))):
-        logging.info("No missing, so use simplest segment detrend.")
-        x_win_detr = detrend(
-            x_win.values, axis=-1, type="linear"
-        )  # <-- missing data makes this not work
-        x_win = xr.DataArray(x_win_detr, dims=x_win.dims, coords=x_win.coords)
-    else:
-        logging.warning(
-            "EXTREME WARNING -- This method to detrend with missing values present does not quite work, probably need to do interpolation instead."
-        )
-        logging.warning(
-            "There are missing data in x_win, so have to try to detrend around them."
-        )
-        x_win_cp = x_win.values.copy()
-        logging.info(
-            f"[spacetime_power] x_win_cp windowed data has shape {x_win_cp.shape} \n \t It is a numpy array, copied from x_win which has dims: {x_win.sizes} \n \t ** about to detrend this in the rightmost dimension."
-        )
-        x_win_cp[np.logical_not(np.isnan(x_win_cp))] = detrend(
-            x_win_cp[np.logical_not(np.isnan(x_win_cp))]
-        )
-        x_win = xr.DataArray(x_win_cp, dims=x_win.dims, coords=x_win.coords)
-    logging.debug(
-        f"[spacetime_power] x_win variance of segments: {np.var(x_win, axis=(1,2,3)).values}"
-    )
     # 3. Taper in time to make the signal periodic, as required for FFT.
-    # taper = np.hanning(segsize)  # WK seem to use some kind of stretched out hanning window; unclear if it matters
-    taper = split_hann_taper(segsize, time_taper)  # default 0.1 replicates NCL's
-    x_wintap = x_win * taper  # would do XTAPER = (X - X.mean())*series_taper + X.mean()
-    # But since we have removed the mean, taper going to 0 is equivalent to taper going to the mean.
-    logging.debug(
-        f"[spacetime_power] x_wintap variance of segments: {np.var(x_wintap, axis=(1,2,3)).values}"
-    )
-
+    # Each segment has its mean removed (by the detrend), so a taper going to 0
+    # is equivalent to a taper going to the mean.
+    taper = split_hann_taper(segsize, time_taper)[:, np.newaxis, np.newaxis]  # default 0.1 is close to NCL's 10% taper
     if lon_taper:
-        x_wintap = x_wintap * xr.DataArray(split_hann_taper(lon_size, lon_taper), dims="lon")
+        taper = taper * split_hann_taper(lon_size, lon_taper)
 
-    # Do the transform using 2D FFT
-    # - normalize by dimension sizes
     # n_wave > lon_size zero-pads in longitude (regional=True)
     n_wave = n_circle if regional else lon_size
-    z = np.fft.fft2(x_wintap, s=(n_wave, segsize), axes=(2, 3)) / (n_wave * segsize)
+
+    # 4. One segment at a time: detrend, taper, transform, and accumulate the power,
+    # so memory use does not grow with the number of segments.
+    # The data is real, so the transform in longitude only needs the non-negative
+    # wavenumbers (rfft); these are all that the Hayashi reordering uses.
+    x = data.values
+    power = 0.0
+    for start in starts:
+        seg = detrend(x[start : start + segsize], axis=0, type="linear") * taper
+        z = np.fft.rfft2(seg, s=(segsize, n_wave), axes=(0, 2))  # (frequency, lat, wavenumber)
+        power = power + (z.real**2 + z.imag**2)
+    # mean over segments, and normalize the transform by the dimension sizes
+    power = power / (len(starts) * (n_wave * segsize) ** 2)
 
     # NOTE: with this normalization, the power spectral density should
-    #       be calculated as np.abs(z)**2 * dlon * dt * lon_size * segsize
+    #       be calculated as power * dlon * dt * lon_size * segsize
     #       where dt = 1/spd, so dt*segsize=[length of segment in time]
     #       and dlon = lon[1]-lon[0] (= size of longitude dimension in degrees)
     #       _When only the positive frequencies are used, also multiply by 2._
     # AND: the integral of the power spectral density is then equal to the variance
-    #      In this case, gets the variance of x_wintap; for suitably large segsize,
-    #      the tapering shouldn't matter much, so VAR[x_wintap] ≃ VAR[x_win]
-    # TEST OF INT[psd] = VAR[x_wintap]:
-    # dlon = x_wintap['lon'][1].item()-x_wintap['lon'][0].item()
-    # dt = 1/spd
-    # Nlon = lon_size
-    # Nt = segsize
-    # print(f"{dlon = }, {dt = }, {Nlon = }, {Nt = }")
-    # psd = (np.abs(z)**2) * dlon * dt * (Nlon * Nt)
-    # logging.debug(f"{psd.shape = }")
-    # variance = np.var(x_wintap, axis=(2,3))
-    # logging.debug(f"VARIANCE ARRAY IS LEFT AS: {variance.shape = }")
-    # kx = np.fft.fftfreq(Nlon, dlon)
-    # ky = np.fft.fftfreq(Nt, dt)
-    # psd_integral = np.sum(psd, axis=(2,3))* (kx[1]-kx[0]) * (ky[1]-ky[0])
-    # logging.debug(f"PSD_INTEGRAL SHAPE: {psd_integral.shape}")
-    # print(f"Variance of data (0,0): {variance[0,0]} -- Integral of spectrum: {psd_integral[0,0]}")
+    #      of the tapered segments; for suitably large segsize, the tapering
+    #      shouldn't matter much. (see scripts/parseval_test.py)
 
-    # z has both positive & negative frequencies : usually you'd take the positive in each dimension and double it
-
-    # Or do the transform with 2 steps (equivalent!)
-    # z = np.fft.fft(x_wintap, axis=2) / lon_size  # note that np.fft.fft() produces same answers as NCL cfftf
-    # z = np.fft.fft(z, axis=3) / segsize
-
-    z = xr.DataArray(
-        z,
-        dims=("time", "lat", "wavenumber", "frequency"),
-        coords={
-            "time": x_wintap["time"],
-            "lat": x_wintap["lat"],
-            "wavenumber": np.fft.fftfreq(n_wave, 1 / n_wave),
-            "frequency": np.fft.fftfreq(segsize, 1 / spd),
-        },
+    # 5. The FFT is returned in ``standard order``, with negative frequencies in the
+    # second half of the array. The usual np.fft.fftshift is INCORRECT TO GET THE
+    # PROPAGATION DIRECTION OF ZONAL WAVES (it ends up opposite in wavenumber), so
+    # apply the reordering per Hayashi to get the correct wave propagation convention.
+    power, wave, nfreq = _hayashi_reorder(np.moveaxis(power, 0, -1))
+    z_pee = xr.DataArray(
+        power,
+        dims=("lat", "wavenumber", "frequency"),
+        coords={"lat": data["lat"], "wavenumber": wave, "frequency": nfreq * spd / segsize},
     )
 
-    # The FFT is returned following ``standard order`` which has negative frequencies in second half of array.
-    #
-    # IMPORTANT:
-    # If this were typical 2D FFT, we would do the following to get the frequencies and reorder:
-    #         z_k = np.fft.fftfreq(x_wintap.shape[-2], 1/lon_size)
-    #         z_v = np.fft.fftfreq(x_wintap.shape[-1], 1)  # Assumes 1/(1-day) timestep
-    # reshape to get the frequencies centered
-    #         z_centered = np.fft.fftshift(z, axes=(2,3))
-    #         z_k_c = np.fft.fftshift(z_k)
-    #         z_v_c = np.fft.fftshift(z_v)
-    # and convert to DataArray as this:
-    #         d1 = list(x_win.dims)
-    #         d1[-2] = "wavenumber"
-    #         d1[-1] = "frequency"
-    #         c1 = {}
-    #         for d in d1:
-    #             if d in x_win.coords:
-    #                 c1[d] = x_win[d]
-    #             elif d == "wavenumber":
-    #                 c1[d] = z_k_c
-    #             elif d == "frequency":
-    #                 c1[d] = z_v_c
-    #         z_centered = xr.DataArray(z_centered, dims=d1, coords=c1)
-    # BUT THAT IS INCORRECT TO GET THE PROPAGATION DIRECTION OF ZONAL WAVES
-    # (in testing, it seems to end up opposite in wavenumber)
-    # Apply reordering per Hayashi to get correct wave propagation convention
-    #     this function is customized to expect z to be a DataArray
-    z_pee = resolveWavesHayashi(z, segsize // spd, spd)
-    # z_pee is spectral power already.
-    # z_pee is a DataArray w/ coordinate vars for wavenumber & frequency
-
-    # average over all available segments and sum over latitude
+    # combine over latitude
     # OUTPUT DEPENDS ON SYMMETRIES
     if dosymmetries:
         # multipy by 2 b/c we only used one hemisphere
-        z_symmetric = (
-            2.0
-            * z_pee.isel(lat=z_pee.lat < 0).mean(dim="time")
-        )
+        z_symmetric = 2.0 * z_pee.isel(lat=z_pee.lat < 0)
         z_symmetric = _apply_lat_aggregation(z_symmetric, lataggreg)
         z_symmetric.name = "power"
-        z_antisymmetric = (
-            2.0
-            * z_pee.isel(lat=z_pee.lat > 0).mean(dim="time")
-        )
+        z_antisymmetric = 2.0 * z_pee.isel(lat=z_pee.lat > 0)
         z_antisymmetric = _apply_lat_aggregation(z_antisymmetric, lataggreg)
         z_antisymmetric.name = "power"
         z_final = xr.concat([z_symmetric, z_antisymmetric], "component")
         z_final = z_final.assign_coords({"component": ["symmetric", "antisymmetric"]})
     else:
-        lat = z_pee["lat"]
-        lat_inds = np.argwhere(((lat <= nlat) & (lat >= slat)).values).squeeze()
-        z_final = z_pee.isel(lat=lat_inds).mean(dim="time")
-        z_final = _apply_lat_aggregation(z_final, lataggreg)
+        z_final = _apply_lat_aggregation(z_pee, lataggreg)
     return z_final
 
 def _apply_lat_aggregation(d, lataggreg):
+    """Combine the latitudes of `d` with the sum or the mean.
+
+    Parameters
+    ----------
+    d : xarray.DataArray
+        Array with a ``lat`` dimension.
+    lataggreg : {'sum', 'mean'}
+        The operation.
+
+    Returns
+    -------
+    xarray.DataArray
+        `d` reduced over ``lat``.
+    """
     if lataggreg == 'sum':
-        r = d.sum(dim='lat').squeeze()
+        r = d.sum(dim='lat')
     elif lataggreg == 'mean':
-        r = d.mean(dim='lat').squeeze()
+        r = d.mean(dim='lat')
     else:
         raise ValueError(f"lataggreg set to {lataggreg}, must be `mean` or `sum`")
     return r
 
 
-def genDispersionCurves(nWaveType=6, nPlanetaryWave=50, rlat=0, Ahe=[50, 25, 12]):
-    """
-    Function to derive the shallow water dispersion curves. Closely follows NCL version.
+def genDispersionCurves(nWaveType=6, nPlanetaryWave=50, rlat=0, Ahe=(50, 25, 12)):
+    """Shallow-water dispersion curves of equatorial waves.
 
-    input:
-        nWaveType : integer, number of wave types to do
-        nPlanetaryWave: integer
-        rlat: latitude in radians (just one latitude, usually 0.0)
-        Ahe: [50.,25.,12.] equivalent depths
-              ==> defines parameter: nEquivDepth ; integer, number of equivalent depths to do == len(Ahe)
+    The curves are meant to be drawn on a wavenumber-frequency spectrum. The
+    function closely follows NCL's ``genDispersionCurves``.
 
-    returns: tuple of size 2
-        Afreq: Frequency, shape is (nWaveType, nEquivDepth, nPlanetaryWave)
-        Apzwn: Zonal savenumber, shape is (nWaveType, nEquivDepth, nPlanetaryWave)
+    Parameters
+    ----------
+    nWaveType : int, default 6
+        Number of wave types to compute, in the order given in the Notes.
+    nPlanetaryWave : int, default 50
+        Number of wavenumbers, evenly spaced from 20 to -20.
+    rlat : float, default 0
+        Latitude, in radians.
+    Ahe : sequence of float, default (50, 25, 12)
+        Equivalent depths, in meters.
 
-    notes:
-        The outputs contain both symmetric and antisymmetric waves. In the case of
-        nWaveType == 6:
-        0,1,2 are (ASYMMETRIC) "MRG", "IG", "EIG" (mixed rossby gravity, inertial gravity, equatorial inertial gravity)
-        3,4,5 are (SYMMETRIC) "Kelvin", "ER", "IG" (Kelvin, equatorial rossby, inertial gravity)
+    Returns
+    -------
+    Afreq : numpy.ndarray
+        Frequency in cycles per day, with shape
+        (`nWaveType`, ``len(Ahe)``, `nPlanetaryWave`). It is NaN where a wave
+        has no solution at a wavenumber.
+    Apzwn : numpy.ndarray
+        Zonal wavenumber, with the same shape.
+
+    Notes
+    -----
+    The wave types, along the first dimension, are
+
+    0. mixed Rossby-gravity (MRG) wave; zero and negative wavenumbers only
+    1. n = 0 eastward inertia-gravity (EIG) wave; zero and positive
+       wavenumbers only
+    2. n = 2 inertia-gravity (IG) wave
+    3. n = 1 equatorial Rossby (ER) wave; negative wavenumbers only
+    4. Kelvin wave
+    5. n = 1 inertia-gravity (IG) wave
+
+    Waves 0 to 2 are antisymmetric about the equator and waves 3 to 5 are
+    symmetric. The second dimension follows the order of `Ahe`.
+
+    The Kelvin curve is given at all wavenumbers; at negative wavenumbers its
+    frequency is negative.
+
+    Examples
+    --------
+    >>> freq, wavenumber = genDispersionCurves()
+    >>> for wave in (3, 4, 5):  # the symmetric waves
+    ...     for depth in range(3):
+    ...         ax.plot(wavenumber[wave, depth], freq[wave, depth])
     """
     nEquivDepth = len(Ahe)  # this was an input originally, but I don't know why.
     pi = np.pi
-    radius = 6.37122e06  # [m]   average radius of earth
-    g = 9.80665  # [m/s] gravity at 45 deg lat used by the WMO
-    omega = 7.292e-05  # [1/s] earth's angular vel
     # U     = 0.0   # NOT USED, so Commented
     # Un    = 0.0   # since Un = U*T/L  # NOT USED, so Commented
     ll = 2.0 * pi * radius * np.cos(np.abs(rlat))
     Beta = 2.0 * omega * np.cos(np.abs(rlat)) / radius
-    fillval = 1e20
+    fillval = np.nan  # where a wave has no solution at a wavenumber
 
     # NOTE: original code used a variable called del,
     #       I just replace that with `dell` because `del` is a python keyword.
@@ -1184,14 +1261,10 @@ def genDispersionCurves(nWaveType=6, nPlanetaryWave=50, rlat=0, Ahe=[50, 25, 12]
             # he is the current equivalent depth
             # T = 1./np.sqrt(Beta)*(g*he)**(0.25) This is close to pre-factor of the dispersion relation, but is not used.
             c = np.sqrt(g * he)  # phase speed
-            L = np.sqrt(
-                c / Beta
-            )  # was: (g*he)**(0.25)/np.sqrt(Beta), this is Rossby radius of deformation
 
             for wn in range(1, nPlanetaryWave + 1):
                 s = -20.0 * (wn - 1) * 2.0 / (nPlanetaryWave - 1) + 20.0
                 k = 2.0 * np.pi * s / ll
-                kn = k * L
 
                 # Anti-symmetric curves
                 if ww == 1:  # MRG wave
@@ -1252,28 +1325,34 @@ def genDispersionCurves(nWaveType=6, nPlanetaryWave=50, rlat=0, Ahe=[50, 25, 12]
                             + g * he * Beta * k / deif
                         )
 
-                eif = deif  # + k*U since  U=0.0
-                P = 2.0 * np.pi / (eif * 24.0 * 60.0 * 60.0)  #  => PERIOD
-                # dps  = deif/k  # Does not seem to be used.
-                # R    = L #<-- this seemed unnecessary, I just changed R to L in Rdeg
-                # Rdeg = (180.*L)/(pi*6.37e6) # And it doesn't get used.
-
-                Apzwn[ww - 1, ed - 1, wn - 1] = s
-                if deif != fillval:
-                    # P = 2.*pi/(eif*24.*60.*60.) # not sure why we would re-calculate now
-                    Afreq[ww - 1, ed - 1, wn - 1] = 1.0 / P
-                else:
-                    Afreq[ww - 1, ed - 1, wn - 1] = fillval
+                # ed is already 0-based (from enumerate), unlike ww and wn
+                Apzwn[ww - 1, ed, wn - 1] = s
+                # [rad/s] -> cycles per day (U = 0, so no Doppler shift k*U)
+                Afreq[ww - 1, ed, wn - 1] = deif * 86400.0 / (2.0 * pi)
     return Afreq, Apzwn
 
 
-def get_params(lat, radius=6.37122e06, omega=7.292e-05):
-    """Returns latitude in radians,
-    the perimeter of the small-circle at latitude,
-    beta factor at latitude
+def get_params(lat, radius=radius, omega=omega):
+    """Latitude in radians, length of the latitude circle, and beta.
 
-    requires planetary radius (meters) and angular velocity (radians/second),
-    which have default values that are appropriate for Earth.
+    Parameters
+    ----------
+    lat : float
+        Latitude, in degrees.
+    radius : float, optional
+        Radius of the planet, in meters. The default is the Earth's.
+    omega : float, optional
+        Angular velocity of the planet, in radians per second. The default is
+        the Earth's.
+
+    Returns
+    -------
+    latr : float
+        Absolute value of the latitude, in radians.
+    perimeter : float
+        Length of the latitude circle, in meters.
+    beta : float
+        ``2 * omega * cos(lat) / radius``, in 1/(m s).
     """
     pi = np.pi
     latr = np.radians(np.absolute(lat))
@@ -1285,61 +1364,54 @@ def get_params(lat, radius=6.37122e06, omega=7.292e-05):
 def get_dispersion_curves(
     wavenumber_dim, dispersion_relation, lat, min_edepth, max_edepth
 ):
-    """Convenience function to get the dispersion curve values (frequency)
-    for wavenumbers in wavenumber_dim bounded by min/max equivalent depths.
+    """Dispersion curves of one wave for two equivalent depths.
 
-     wavenumber_dim
-         array of wavenumbers, determines the output size
+    Parameters
+    ----------
+    wavenumber_dim : array-like
+        Zonal wavenumbers, 1-D.
+    dispersion_relation : callable
+        Function of (latitude, wavenumber, equivalent depth) that returns the
+        frequency, such as `kelvin_wave_dispersion`.
+    lat : float
+        Latitude, in degrees.
+    min_edepth, max_edepth : float
+        The two equivalent depths, in meters.
 
-     dispersion_relation : func
-         function to call to calculate the dispersion relation
-
-     lat : float
-         latitude (degrees)
-
-     min_edepth, max_edepth : float
-         minimum and maximum equivalent depth (meters)
-
-     returns f1, f2
-         arrays of frequencies at each wavenumber
-
-
+    Returns
+    -------
+    f1, f2 : xarray.DataArray
+        Frequency at each wavenumber for `min_edepth` and for `max_edepth`,
+        with the dimension ``wavenumber``.
     """
     wavenumber_array = xr.DataArray(wavenumber_dim, dims=["wavenumber"])
-    # Calculate f1 and f2 in a vectorized manner
-    f1 = xr.apply_ufunc(
-        dispersion_relation,
-        lat,
-        wavenumber_array,
-        min_edepth,
-        input_core_dims=[[], ["wavenumber"], []],
-        vectorize=True,
-        dask="parallelized",
-        output_core_dims=[["wavenumber"]],
-    )
-
-    f2 = xr.apply_ufunc(
-        dispersion_relation,
-        lat,
-        wavenumber_array,
-        max_edepth,
-        input_core_dims=[[], ["wavenumber"], []],
-        vectorize=True,
-        dask="parallelized",
-        output_core_dims=[["wavenumber"]],
-    )
+    f1 = dispersion_relation(lat, wavenumber_array, min_edepth)
+    f2 = dispersion_relation(lat, wavenumber_array, max_edepth)
     return f1, f2
 
 
 def kelvin_wave_dispersion(latitude, wavenumber, equivalent_depth):
-    """Given wavenumber get the Kelvin mode frequency (cpd)
-       for the given latitude and equivalent depth.
+    """Frequency of the Kelvin wave.
 
+    Parameters
+    ----------
     latitude : float
-      latitude value (scalar) in degrees
-
+        Latitude, in degrees.
     wavenumber : array-like
-      all the wavenumbers for which to get the frequencies
+        Zonal wavenumber: the number of waves around the latitude circle.
+    equivalent_depth : float
+        Equivalent depth, in meters.
+
+    Returns
+    -------
+    array-like
+        Frequency in cycles per day, of the same type as `wavenumber`. It has
+        the sign of the wavenumber, which is eastward propagation.
+
+    Notes
+    -----
+    The angular frequency is ``c * k``, where ``c = sqrt(g * equivalent_depth)``
+    and k is the wavenumber in radians per meter.
     """
     latr, perimeter, beta = get_params(latitude)
     # When wavenumber is an array, k & angular_frequency are arrays
@@ -1352,25 +1424,39 @@ def kelvin_wave_dispersion(latitude, wavenumber, equivalent_depth):
 
 
 def eq_rossby_wave_dispersion(latitude, wavenumber, equivalent_depth):
-    """Given wavenumber get the (n=1) Equatorial rossby mode frequency (cpd)
-    for the given latitude and equivalent depth.
+    """Frequency of the n = 1 equatorial Rossby wave.
 
-    note: In Gehne's code, there is a solver used to solve
-    for the roots of another dispersion relation.
-    Not sure if that is b/c they use the primitive equations
-    versus the SWE. Their ref is Wheeler & Nguyen (eq 13)
+    Parameters
+    ----------
+    latitude : float
+        Latitude, in degrees.
+    wavenumber : array-like
+        Zonal wavenumber: the number of waves around the latitude circle.
+    equivalent_depth : float
+        Equivalent depth, in meters.
+
+    Returns
+    -------
+    array-like
+        Frequency in cycles per day, of the same type as `wavenumber`. It is
+        positive at negative wavenumbers (westward propagation) and NaN at
+        zero and positive wavenumbers.
+
+    Notes
+    -----
+    The angular frequency is ``-beta * k / (k**2 + (2 * n + 1) * beta / c)``
+    with n = 1, where ``c = sqrt(g * equivalent_depth)`` and k is the
+    wavenumber in radians per meter.
+
+    In Gehne's code (``tropical_diagnostics``), a solver finds the roots of
+    another dispersion relation, with reference to Wheeler and Nguyen (their
+    equation 13). It is not clear whether that is because they use the
+    primitive equations rather than the shallow-water equations.
     """
     n = 1.0  # This should probably actually be an integer
     latr, perimeter, beta = get_params(latitude)
     k = 2.0 * np.pi * wavenumber / perimeter  # wavenumber in [rad m^{-1}]
     c = np.sqrt(g * equivalent_depth)  # phase speed, m/s
-    # if k < 0:
-    #     angular_frequency = (-1*beta*k)/(k*k + ((2*n +1)*beta)/c) # [rad s^{-1}]
-    #     period = (2.*pi)/(angular_frequency * 86400.)
-    #     frequency = 1 /  period # cycles per day
-    #     return frequency
-    # else:
-    #     return np.nan
     angular_frequency = (-1 * beta * k) / (
         k * k + ((2 * n + 1) * beta) / c
     )  # [rad s^{-1}]
@@ -1380,6 +1466,33 @@ def eq_rossby_wave_dispersion(latitude, wavenumber, equivalent_depth):
 
 
 def mrg_wave_dispersion(latitude, wavenumber, equivalent_depth):
+    """Frequency of the mixed Rossby-gravity (MRG) wave.
+
+    Parameters
+    ----------
+    latitude : float
+        Latitude, in degrees.
+    wavenumber : array-like
+        Zonal wavenumber: the number of waves around the latitude circle.
+    equivalent_depth : float
+        Equivalent depth, in meters.
+
+    Returns
+    -------
+    array-like
+        Frequency in cycles per day, of the same type as `wavenumber`. It is
+        positive at negative wavenumbers (westward propagation) and negative
+        at positive wavenumbers, which is the same westward wave. It is NaN at
+        wavenumber zero.
+
+    Notes
+    -----
+    The angular frequency is ``0.5 * c * k * (1 - sqrt(1 + 4 * beta / (k**2 * c)))``,
+    where ``c = sqrt(g * equivalent_depth)`` and k is the wavenumber in radians
+    per meter. This is one of the two roots of the n = 0 solution; the other,
+    with a plus sign in front of the square root, is the eastward
+    inertia-gravity (EIG) wave.
+    """
     # note: the dispersion is nearly identical to eig0
     # because they are the positive and negative roots for the n=0
     # solution.
@@ -1391,170 +1504,239 @@ def mrg_wave_dispersion(latitude, wavenumber, equivalent_depth):
     # change to + for the eastward IG0 wave.
     period = (2 * np.pi) / (angular_frequency * 86400)
     frequency = 1 / period
-    # print(f"mrg_wave_dispersion: {c = }, min k {k.min().item()}, max k {k.max().item()}, min w {angular_frequency.min().item()}, max w {angular_frequency.max().item()}")
     return frequency  # xr.where(k<0,frequency, np.nan)
 
 
-def kelvin_wave_mask(wavenumber_dim, frequency_dim, do_profiling=None):
-    # define the function that will be used
-    # for the dispersion curves
-    dispersion_relation = kelvin_wave_dispersion
-    # Create meshgrid of wavenumber and frequency
-    with optional_timer(do_profiling, "[kelvin_wave_mask] broadcast"):
-        wn, freq = xr.broadcast(wavenumber_dim, frequency_dim)
+def _dispersion_band_mask(
+    wavenumber_dim,
+    frequency_dim,
+    dispersion_relation,
+    natural_direction,
+    direction,
+    wavenum_range,
+    period_range=None,
+    edepth_range=(8, 90),
+    lat=0,
+):
+    """Mask of the region between two dispersion curves of one wave.
 
-    # KELVIN REGION:
-    # Hard coded: Equivalent depths 8m & 90m
-    lat = 0
-    min_period = 2.5  # days
-    max_period = 20  # days
-    max_wavenum = 14
-    min_wavenum = 1
-    min_edepth = 8
-    max_edepth = 90
+    Parameters
+    ----------
+    wavenumber_dim, frequency_dim : xarray.DataArray
+        The wavenumber and frequency coordinates, each 1-D.
+    dispersion_relation : callable
+        Function of (latitude, wavenumber, equivalent depth) that returns the
+        frequency in cycles per day.
+    natural_direction : {'eastward', 'westward'}
+        Direction in which the wave propagates according to
+        `dispersion_relation`.
+    direction : {'eastward', 'westward', 'both'}
+        Direction to select.
+    wavenum_range : pair of float
+        Smallest and largest absolute wavenumber.
+    period_range : pair of float, optional
+        Shortest and longest period, in days. The default is no limit.
+    edepth_range : pair of float, default (8, 90)
+        Equivalent depths of the two curves, in meters.
+    lat : float, default 0
+        Latitude, in degrees.
 
-    # Frequency cutoffs: 17 and 2.5 cycles-per-day
-    # return frequencies for each wavenumber
-    # f1 = []
-    # f2 = []
-    # for k in wavenumber_dim:
-    #     f1.append(kelvin_wave_dispersion(lat, k, min_edepth))
-    #     f2.append(kelvin_wave_dispersion(lat, k, max_edepth))
-    # f1 = xr.DataArray(f1, dims=['wavenumber'], coords={'wavenumber': wavenumber_dim}).broadcast_like(freq)
-    # f2 = xr.DataArray(f2, dims=['wavenumber'], coords={'wavenumber': wavenumber_dim}).broadcast_like(freq)
+    Returns
+    -------
+    xarray.DataArray
+        1 inside the region and 0 outside.
 
-    with optional_timer(
-        do_profiling, "[kelvin_wave_mask] dispersion curves, broadcast 2"
-    ):
-        f1, f2 = get_dispersion_curves(
-            wavenumber_dim, dispersion_relation, lat, min_edepth, max_edepth
-        )
-        # Broadcast f1 and f2 to match freq dimensions
-        f1 = f1.broadcast_like(freq)
-        f2 = f2.broadcast_like(freq)
+    Raises
+    ------
+    ValueError
+        If `direction` is not one of the three values.
 
-    # Create masks
-    with optional_timer(do_profiling, "[kelvin_wave_mask] masking"):
-        # Frequency/Period limits; not really needed for KW b/c dispersion bounds frequency
-        mask_freq = xr.where(
-            (np.abs(freq) >= 1 / max_period) & (np.abs(freq) <= 1 / min_period), 1, 0
-        )
-        # Dispersion Curve limits
-        mask_above_line = wn.copy().astype(int)
-        # Assuming wavenumber_dim, freq, f1, and f2 are xarray DataArrays
-        wav_sign = xr.where(wavenumber_dim < 0, -1, 1)
-        # Create masks for positive and negative wavenumbers
-        mask_positive = (freq > f1) & (freq < f2)
-        mask_negative = (freq < f1) & (freq > f2)
-        # Combine masks based on wavenumber sign
-        mask_above_line = xr.where(wav_sign < 0, mask_negative, mask_positive)
-        # Convert boolean to int (1 and 0) (not strictly necessary, but to be consistent)
-        mask_above_line = mask_above_line.astype(int)
-        # Wavenumber limits
-        mask_wavenumber = xr.where(
-            (np.abs(wn) >= min_wavenum) & (np.abs(wn) <= max_wavenum), 1, 0
-        )
-
-    # Combine masks
-    final_mask = mask_wavenumber & mask_freq & mask_above_line
-    return final_mask
-
-
-def equatorial_rossby_wave_mask(wavenumber_dim, frequency_dim):
-    dispersion_relation = eq_rossby_wave_dispersion
-    lat = 0
+    See Also
+    --------
+    kelvin_wave_mask : describes the conventions.
+    """
+    if direction not in ("eastward", "westward", "both"):
+        raise ValueError(f"direction must be 'eastward', 'westward' or 'both'; got {direction!r}")
     wn, freq = xr.broadcast(wavenumber_dim, frequency_dim)
-    # f1 = []
-    # f2 = []
-    min_edepth = 8  # m
-    max_edepth = 90
-    min_wavenum = 1
-    max_wavenum = 10
-    # for k in wavenumber_dim:
-    #     f1.append(eq_rossby_wave_dispersion(lat, k, min_edepth))
-    #     f2.append(eq_rossby_wave_dispersion(lat, k, max_edepth))
-    # f1 = np.array(f1)
-    # f2 = np.array(f2)
 
-    f1, f2 = get_dispersion_curves(
-        wavenumber_dim, dispersion_relation, lat, min_edepth, max_edepth
+    def band(k, f):
+        # between the dispersion curves for the two equivalent depths
+        f1, f2 = (dispersion_relation(lat, k, edepth) for edepth in edepth_range)
+        return (f > np.minimum(f1, f2)) & (f < np.maximum(f1, f2))
+
+    # Each region is paired with its image under (k, f) -> (-k, -f), which is the
+    # same wave: the spectrum is symmetric about the origin.
+    mask = xr.zeros_like(wn, dtype=bool)
+    if direction in (natural_direction, "both"):
+        mask = mask | band(wn, freq) | band(-wn, -freq)
+    if direction != natural_direction:  # the mirror image in wavenumber
+        mask = mask | band(-wn, freq) | band(wn, -freq)
+    mask = mask & (np.abs(wn) >= wavenum_range[0]) & (np.abs(wn) <= wavenum_range[1])
+    if period_range is not None:
+        mask = mask & (np.abs(freq) >= 1 / period_range[1]) & (np.abs(freq) <= 1 / period_range[0])
+    return mask.astype(int)
+
+
+def kelvin_wave_mask(wavenumber_dim, frequency_dim, direction="eastward"):
+    """Mask of the Kelvin-wave region of a wavenumber-frequency spectrum.
+
+    The region lies between the Kelvin-wave dispersion curves for equivalent
+    depths of 8 m and 90 m, at wavenumbers 1 to 14 and periods of 2.5 to 20
+    days.
+
+    Parameters
+    ----------
+    wavenumber_dim : xarray.DataArray
+        The wavenumber coordinate of the spectrum, such as ``power.wavenumber``.
+    frequency_dim : xarray.DataArray
+        The frequency coordinate of the spectrum, in cycles per day, such as
+        ``power.frequency``.
+    direction : {'eastward', 'westward', 'both'}, default 'eastward'
+        Propagation direction to select. Kelvin waves propagate eastward.
+        'westward' selects the mirror image of the region in wavenumber, where
+        there are no Kelvin waves, for comparison; 'both' selects the two.
+
+    Returns
+    -------
+    xarray.DataArray
+        1 inside the region and 0 outside, with the dimensions and coordinates
+        of the two inputs.
+
+    Raises
+    ------
+    ValueError
+        If `direction` is not 'eastward', 'westward' or 'both'.
+
+    Notes
+    -----
+    The mask uses the convention of `spacetime_power`: eastward waves have
+    wavenumber and frequency of the same sign. Like the spectrum, the mask is
+    symmetric about the origin: a region at (k, f) is repeated at (-k, -f),
+    which is the same wave. To count each wave once, when summing power for
+    example, use the positive frequencies only.
+
+    Examples
+    --------
+    >>> mask = kelvin_wave_mask(power.wavenumber, power.frequency)
+    >>> kelvin_power = power.where(mask == 1).sel(frequency=slice(0, None)).sum()
+    """
+    # Equivalent depths 8 m & 90 m, wavenumbers 1-14, periods 2.5-20 days.
+    # The period limits are not really needed b/c the dispersion curves bound frequency.
+    return _dispersion_band_mask(
+        wavenumber_dim, frequency_dim, kelvin_wave_dispersion, "eastward", direction,
+        wavenum_range=(1, 14), period_range=(2.5, 20),
     )
-    # Broadcast f1 and f2 to match freq dimensions
-    f1 = f1.broadcast_like(freq)
-    f2 = f2.broadcast_like(freq)
 
-    # Create masks
-    mask_freq = xr.where((np.abs(freq) >= 0), 1, 0)
 
-    mask_wavenumber = xr.where(
-        (np.abs(wn) >= min_wavenum) & (np.abs(wn) <= max_wavenum), 1, 0
+def equatorial_rossby_wave_mask(wavenumber_dim, frequency_dim, direction="westward"):
+    """Mask of the equatorial Rossby wave region of a wavenumber-frequency spectrum.
+
+    The region lies between the n = 1 equatorial Rossby wave dispersion curves
+    for equivalent depths of 8 m and 90 m, at wavenumbers 1 to 10.
+
+    Parameters
+    ----------
+    wavenumber_dim : xarray.DataArray
+        The wavenumber coordinate of the spectrum, such as ``power.wavenumber``.
+    frequency_dim : xarray.DataArray
+        The frequency coordinate of the spectrum, in cycles per day, such as
+        ``power.frequency``.
+    direction : {'eastward', 'westward', 'both'}, default 'westward'
+        Propagation direction to select. Equatorial Rossby waves propagate
+        westward. 'eastward' selects the mirror image of the region in
+        wavenumber, for comparison; 'both' selects the two.
+
+    Returns
+    -------
+    xarray.DataArray
+        1 inside the region and 0 outside, with the dimensions and coordinates
+        of the two inputs.
+
+    Raises
+    ------
+    ValueError
+        If `direction` is not 'eastward', 'westward' or 'both'.
+
+    See Also
+    --------
+    kelvin_wave_mask : describes the conventions, which are the same here.
+    """
+    # Equivalent depths 8 m & 90 m, wavenumbers 1-10.
+    return _dispersion_band_mask(
+        wavenumber_dim, frequency_dim, eq_rossby_wave_dispersion, "westward", direction,
+        wavenum_range=(1, 10),
     )
 
-    # mask_above_line = wn.copy().astype(int)
 
-    # for i, wav in enumerate(wavenumber_dim):
-    #     if wav > 0:
-    #         mask_above_line[i,:] = xr.where( (freq[i,:] < f1[i])&(freq[i,:] > f2[i]), 1, 0)
-    #     else:
-    #         mask_above_line[i,:] = xr.where( (freq[i,:] > f1[i])&(freq[i,:] < f2[i]), 1, 0)
+def mrg_wave_mask(wavenumber_dim, frequency_dim, direction="westward"):
+    """Mask of the mixed Rossby-gravity (MRG) wave region of a wavenumber-frequency spectrum.
 
-    ## Vectorize
-    # Dispersion Curve limits
-    mask_above_line = wn.copy().astype(int)
-    # Assuming wavenumber_dim, freq, f1, and f2 are xarray DataArrays
-    wav_sign = xr.where(wavenumber_dim < 0, -1, 1)
-    # Create masks for positive and negative wavenumbers
-    mask_positive = (freq < f1) & (freq > f2)
-    mask_negative = (freq > f1) & (freq < f2)
-    # Combine masks based on wavenumber sign
-    mask_above_line = xr.where(wav_sign < 0, mask_negative, mask_positive)
-    # Convert boolean to int (1 and 0) (not strictly necessary, but to be consistent)
-    mask_above_line = mask_above_line.astype(int)
-    ##
+    The region lies between the MRG wave dispersion curves for equivalent
+    depths of 8 m and 90 m, at wavenumbers 1 to 10.
 
-    # mask_above_ten = xr.where(np.abs(wn)>10, 0, 1)
-    # Combine masks
-    final_mask = mask_freq & mask_above_line & mask_wavenumber
-    return final_mask
+    Parameters
+    ----------
+    wavenumber_dim : xarray.DataArray
+        The wavenumber coordinate of the spectrum, such as ``power.wavenumber``.
+    frequency_dim : xarray.DataArray
+        The frequency coordinate of the spectrum, in cycles per day, such as
+        ``power.frequency``.
+    direction : {'eastward', 'westward', 'both'}, default 'westward'
+        Propagation direction to select. MRG waves propagate westward.
+        'eastward' selects the mirror image of the region in wavenumber, for
+        comparison; 'both' selects the two. The mirror image is not the region
+        of the n = 0 eastward inertia-gravity wave.
 
+    Returns
+    -------
+    xarray.DataArray
+        1 inside the region and 0 outside, with the dimensions and coordinates
+        of the two inputs.
 
-def mrg_wave_mask(wavenumber_dim, frequency_dim):
-    dispersion_relation = mrg_wave_dispersion
-    lat = 0
-    wn, freq = xr.broadcast(wavenumber_dim, frequency_dim)
-    min_edepth = 8  # m
-    max_edepth = 90
-    min_wavenum = 1
-    max_wavenum = 10
-    f1, f2 = get_dispersion_curves(
-        wavenumber_dim, dispersion_relation, lat, min_edepth, max_edepth
+    Raises
+    ------
+    ValueError
+        If `direction` is not 'eastward', 'westward' or 'both'.
+
+    See Also
+    --------
+    kelvin_wave_mask : describes the conventions, which are the same here.
+    """
+    # Equivalent depths 8 m & 90 m, wavenumbers 1-10.
+    return _dispersion_band_mask(
+        wavenumber_dim, frequency_dim, mrg_wave_dispersion, "westward", direction,
+        wavenum_range=(1, 10),
     )
-    # Broadcast f1 and f2 to match freq dimensions
-    f1 = f1.broadcast_like(freq)
-    f2 = f2.broadcast_like(freq)
-    # Create masks
-    mask_wavenumber = xr.where(
-        (np.abs(wn) >= min_wavenum) & (np.abs(wn) <= max_wavenum), 1, 0
-    )
-    # Dispersion Curve limits
-    mask_above_line = wn.copy().astype(int)
-    # Assuming wavenumber_dim, freq, f1, and f2 are xarray DataArrays
-    wav_sign = xr.where(wavenumber_dim < 0, -1, 1)
-    # Create masks for positive and negative wavenumbers
-    mask_positive = (freq < f1) & (freq > f2)
-    mask_negative = (freq > f1) & (freq < f2)
-    # Combine masks based on wavenumber sign
-    mask_above_line = xr.where(wav_sign < 0, mask_negative, mask_positive)
-    # Convert boolean to int (1 and 0) (not strictly necessary, but to be consistent)
-    mask_above_line = mask_above_line.astype(int)
-    # Combine masks
-    final_mask = mask_above_line & mask_wavenumber
-    return final_mask
 
 
 def wv_block_wave_mask(
     wavenumber_dim, frequency_dim, min_wav, max_wav, min_freq, max_freq
 ):
+    """Mask of a rectangle in wavenumber and frequency.
+
+    Parameters
+    ----------
+    wavenumber_dim : xarray.DataArray
+        The wavenumber coordinate of the spectrum.
+    frequency_dim : xarray.DataArray
+        The frequency coordinate of the spectrum.
+    min_wav, max_wav : float
+        Smallest and largest wavenumber of the rectangle, inclusive and with
+        their signs.
+    min_freq, max_freq : float
+        Lowest and highest frequency of the rectangle, inclusive and with
+        their signs.
+
+    Returns
+    -------
+    xarray.DataArray
+        1 inside the rectangle and 0 outside, with the dimensions and
+        coordinates of the two inputs.
+
+    Notes
+    -----
+    Unlike the wave masks, this mask is not repeated at (-k, -f).
+    """
     wn, freq = xr.broadcast(wavenumber_dim, frequency_dim)
     mask = xr.where((wn >= min_wav) & (wn <= max_wav), 1, 0)
     mask = xr.where((freq >= min_freq) & (freq <= max_freq), mask, 0)

@@ -23,13 +23,23 @@ This makes the two modules importable from anywhere (`import wavenumber_frequenc
 | `examples/` | example scripts and the figures they produce |
 | `scripts/` | command-line drivers that take a data file as argument |
 | `tests/` | check scripts, each run with `python tests/<name>.py` |
+| `docs/` | API reference in HTML, built from the docstrings |
 | `notebooks/` | exploratory notebooks |
 | `data/` | twice-daily OLR test data from NCL |
 | `figures/` | spectra from CAM simulations, kept for reference |
 
+## Documentation
+
+Every function has a numpy-style docstring (`help(wf.spacetime_power)`). `docs/` holds the same reference as HTML, made with [pdoc](https://pdoc.dev): open `docs/index.html` in a browser. To rebuild it after changing a docstring, from the repository directory:
+
+```
+pip install pdoc
+pdoc -d numpy -o docs wavenumber_frequency_functions wave_filtering
+```
+
 ## Spectra
 
-The file `wavenumber_frequency_functions.py` contains all the functions needed to produce "wheeler-kiladis diagrams." There are lots of notes included, including some directly copied from NCL's source code.
+The file `wavenumber_frequency_functions.py` contains all the functions needed to produce "wheeler-kiladis diagrams." There are lots of notes included, including some directly copied from NCL's source code. Every function has a docstring with its arguments, what it returns and its conventions; see for example `help(wf.spacetime_power)`.
 
 A Wheeler-Kiladis diagram takes three steps: compute the raw power, estimate a smooth background from it, and divide one by the other.
 
@@ -63,11 +73,11 @@ antisymmetric = normalized.sel(component="antisymmetric")
 
 ### Input
 
-`spacetime_power` takes an xarray `DataArray` with dimensions named `time`, `lat` and `lon`.
+`spacetime_power` takes an xarray `DataArray` with dimensions named `time`, `lat` and `lon`, in any order.
 
 - The data is assumed to be evenly sampled in time; the time coordinate is not used, so say how many samples there are per day with `spd`.
-- Latitudes should run from south to north (`latitude_bounds` is given as `(south, north)`), and for `dosymmetries=True` they must be symmetric about the equator.
-- Missing values are not handled correctly. Fill or interpolate them first.
+- `latitude_bounds` is given as `(south, north)`. For `dosymmetries=True` the latitudes must be symmetric about the equator.
+- Missing values raise an error. Fill or interpolate them first.
 - The data should be in memory (call `.compute()` on a dask-backed array).
 
 ### Options
@@ -116,9 +126,7 @@ z = symmetric.sel(wavenumber=slice(-15, 15), frequency=slice(0.01, 0.8)).transpo
 fig, ax = plt.subplots()
 img = ax.contourf(z.wavenumber, z.frequency, z, levels=np.linspace(0.2, 3.0, 16), cmap="Spectral_r", extend="both")
 
-swfreq, swwn = wf.genDispersionCurves()
-swfreq = np.where(swfreq == 1e20, np.nan, swfreq)   # 1e20 marks points with no solution
-swwn = np.where(swwn == 1e20, np.nan, swwn)
+swfreq, swwn = wf.genDispersionCurves()             # NaN marks points with no solution
 for wave in (3, 4, 5):                               # use (0, 1, 2) for the antisymmetric component
     for depth in range(3):
         ax.plot(swwn[wave, depth], swfreq[wave, depth], color="darkgray")
@@ -145,7 +153,7 @@ python scripts/analysis_like_ncl_save_output.py /path/to/history/files FLUT --hf
 
 ### Notes
 
-At this point, I believe this approach produces results that are _very_ similar to NCL. This has only been tested, however, using daily mean precipitation from climate model output and the twice-daily example data. Missing/invalid data may not be handled correctly. Other variables should be fine because I do not think there are any hard-coded values or assumptions about the physical units, but I haven't tested.
+At this point, I believe this approach produces results that are _very_ similar to NCL. This has only been tested, however, using daily mean precipitation from climate model output and the twice-daily example data. Missing/invalid data is not handled. Other variables should be fine because I do not think there are any hard-coded values or assumptions about the physical units, but I haven't tested.
 
 The module turns on debug logging when it is imported, which makes other libraries verbose too. To quiet it:
 
@@ -188,11 +196,15 @@ The quickest route is `filter_wave`, which averages over a latitude band and app
 import xarray as xr
 import wave_filtering as wf
 
-# the time coordinate must be numeric (here: days), so do not decode it
+# xarray cannot decode this file's time units ("days since 0-0-0"), so leave them alone
 olr = xr.open_dataset("data/OLR.12hr_2yrs.wheeler.nc", decode_times=False)["olr"]
 
 kelvin = wf.filter_wave(olr, "kelvin", spd=2, lat_bounds=(-10, 10))  # (time, lon)
 ```
+
+The data must be evenly sampled in time, with `spd` samples per day, and have no missing values. The time coordinate can be of any type, and the latitudes in either order. The average over latitude has no weights.
+
+The longitudes can span the full circle or part of it. The wavenumber is always the planetary wavenumber (cycles per 360 degrees), found from the spacing of the `lon` coordinate, so a box means the same scales for regional and global data. The transform treats the data as periodic in longitude, so a field filtered from regional data is unreliable near its eastern and western edges.
 
 The named boxes are those of Rios-Berrios et al. (2022): `kelvin`, `advective`, `wig_n1` and `mrg` (see `RIOS_BERRIOS_FILTERS`). Any other box can be passed with `filter_spec`, for example an MJO band:
 
@@ -223,7 +235,9 @@ The masks available are:
 | `build_dispersion_mask` | Wheeler-Kiladis region between the 8 m and 90 m equivalent-depth curves | `kelvin`, `er`, `mrg` |
 | `build_dispersion_box_mask` | box intersected with the band between two equivalent-depth curves | `kelvin`, `wig_n1`, `mrg` (`advective` keeps its box) |
 
-`wave_variance` and `wave_variance_dispersion` return the variance in each band directly.
+`wave_variance` and `wave_variance_dispersion` return the variance in each band directly (the first as a Dataset and the second as a dict, which a future version may make the same).
+
+Every function has a docstring with its arguments, what it returns and its conventions; see for example `help(wf.filter_wave)`.
 
 A note on signs: the spectrum from `fft_spacetime` is raw `numpy.fft.fft2` output, where an eastward wave sits at `sign(k) * sign(f) < 0`. That is the opposite of the plotting convention used by `spacetime_power` (positive wavenumber is eastward). All the masks above are already in the `fft_spacetime` layout. If you build your own mask from the plotting convention, flip the sign of the wavenumber first.
 
