@@ -186,11 +186,13 @@ The quickest route is `filter_wave`, which averages over a latitude band and app
 import xarray as xr
 import wave_filtering as wf
 
-# the time coordinate must be numeric (here: days), so do not decode it
+# xarray cannot decode this file's time units ("days since 0-0-0"), so leave them alone
 olr = xr.open_dataset("data/OLR.12hr_2yrs.wheeler.nc", decode_times=False)["olr"]
 
 kelvin = wf.filter_wave(olr, "kelvin", spd=2, lat_bounds=(-10, 10))  # (time, lon)
 ```
+
+The data must be evenly sampled in time, with `spd` samples per day (the default is 4, for 6-hourly data), and have no missing values. The time coordinate can be of any type, and the latitudes in either order.
 
 The named boxes are those of Rios-Berrios et al. (2022): `kelvin`, `advective`, `wig_n1` and `mrg` (see `RIOS_BERRIOS_FILTERS`). Any other box can be passed with `filter_spec`, for example an MJO band:
 
@@ -222,6 +224,8 @@ The masks available are:
 | `build_dispersion_box_mask` | box intersected with the band between two equivalent-depth curves | `kelvin`, `wig_n1`, `mrg` (`advective` keeps its box) |
 
 `wave_variance` and `wave_variance_dispersion` return the variance in each band directly.
+
+Every function has a docstring with its arguments, what it returns and its conventions; see for example `help(wf.filter_wave)`.
 
 A note on signs: the spectrum from `fft_spacetime` is raw `numpy.fft.fft2` output, where an eastward wave sits at `sign(k) * sign(f) < 0`. That is the opposite of the plotting convention used by `spacetime_power` (positive wavenumber is eastward). All the masks above are already in the `fft_spacetime` layout. If you build your own mask from the plotting convention, flip the sign of the wavenumber first.
 
