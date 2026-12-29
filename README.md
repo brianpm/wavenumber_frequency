@@ -63,11 +63,11 @@ antisymmetric = normalized.sel(component="antisymmetric")
 
 ### Input
 
-`spacetime_power` takes an xarray `DataArray` with dimensions named `time`, `lat` and `lon`.
+`spacetime_power` takes an xarray `DataArray` with dimensions named `time`, `lat` and `lon`, in any order.
 
 - The data is assumed to be evenly sampled in time; the time coordinate is not used, so say how many samples there are per day with `spd`.
-- Latitudes should run from south to north (`latitude_bounds` is given as `(south, north)`), and for `dosymmetries=True` they must be symmetric about the equator.
-- Missing values are not handled correctly. Fill or interpolate them first.
+- `latitude_bounds` is given as `(south, north)`. For `dosymmetries=True` the latitudes must be symmetric about the equator.
+- Missing values raise an error. Fill or interpolate them first.
 - The data should be in memory (call `.compute()` on a dask-backed array).
 
 ### Options
@@ -145,7 +145,7 @@ python scripts/analysis_like_ncl_save_output.py /path/to/history/files FLUT --hf
 
 ### Notes
 
-At this point, I believe this approach produces results that are _very_ similar to NCL. This has only been tested, however, using daily mean precipitation from climate model output and the twice-daily example data. Missing/invalid data may not be handled correctly. Other variables should be fine because I do not think there are any hard-coded values or assumptions about the physical units, but I haven't tested.
+At this point, I believe this approach produces results that are _very_ similar to NCL. This has only been tested, however, using daily mean precipitation from climate model output and the twice-daily example data. Missing/invalid data is not handled. Other variables should be fine because I do not think there are any hard-coded values or assumptions about the physical units, but I haven't tested.
 
 The module turns on debug logging when it is imported, which makes other libraries verbose too. To quiet it:
 

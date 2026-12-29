@@ -5,7 +5,7 @@ import time
 from contextlib import contextmanager
 import logging
 
-logging.basicConfig(level=logging.DEBUG)
+logger = logging.getLogger(__name__)
 
 # module data
 radius = 6.37122e06  # [m]   average radius of earth
@@ -90,8 +90,9 @@ def rmvAnnualCycle(data, spd, fCrit):
     # should be redundant b/c they are conjugate of positive ones.
     cf = np.fft.fft(data.values, axis=time_ax)
     freq = np.fft.fftfreq(ntim, 1 / spd)  # cycles per day
-    cf[(freq != 0) & (np.abs(freq) < fCrit), ...] = 0.0  # keeps the mean
-    z = np.fft.ifft(cf, n=ntim, axis=0)
+    low = (freq != 0) & (np.abs(freq) < fCrit)  # keeps the mean
+    cf[(slice(None),) * time_ax + (low,)] = 0.0
+    z = np.fft.ifft(cf, n=ntim, axis=time_ax)
     # Method 2: Uses the real FFT. In this case,
     # cf = np.fft.rfft(data.values, axis=time_ax)
     # freq = np.linspace(1, (ntim*spd)//2, (ntim*spd)//2) / ntim
@@ -109,7 +110,8 @@ def convolvePosNeg(arr, k, dim, boundary_index):
     arr: numpy ndarray of data
     k: numpy ndarray, same dimension as arr, this should be the kernel
     dim: integer indicating the axis of arr to split
-    boundary_index: integer indicating the position to split dim
+    boundary_index: integer indicating the position to split dim,
+                    or None to convolve the whole array without splitting
 
     Split array along dim at boundary_index;
     perform convolution on each sub-array;
@@ -118,22 +120,35 @@ def convolvePosNeg(arr, k, dim, boundary_index):
 
     `convolve2d` is `scipy.signal.convolve2d()`
     """
-    # arr: numpy ndarray
     oarr = arr.copy()  # maybe not good to make a fresh copy every time?
-    # first pass is [0 : boundary_index)
-    slc1 = [slice(None)] * arr.ndim
-    slc1[dim] = slice(None, boundary_index)
-    arr1 = arr[tuple(slc1)]
-    ans1 = convolve2d(arr1, k, boundary="symm", mode="same")
-    # second pass is [boundary_index+1, end]
-    slc2 = [slice(None)] * arr.ndim
-    slc2[dim] = slice(boundary_index + 1, None)
-    arr2 = arr[tuple(slc2)]
-    ans2 = convolve2d(arr2, k, boundary="symm", mode="same")
-    # fill in the output array
-    oarr[tuple(slc1)] = ans1
-    oarr[tuple(slc2)] = ans2
+    if boundary_index is None:
+        parts = [slice(None)]
+    else:  # [0 : boundary_index) and [boundary_index+1, end]
+        parts = [slice(None, boundary_index), slice(boundary_index + 1, None)]
+    for part in parts:
+        slc = [slice(None)] * arr.ndim
+        slc[dim] = part
+        slc = tuple(slc)
+        if arr[slc].size:  # a side is empty when boundary_index is at an end
+            oarr[slc] = convolve2d(arr[slc], k, boundary="symm", mode="same")
     return oarr
+
+
+def _freq_axis(data, freq_name, freq_ax):
+    """Return (axis number, name, index of zero frequency) of the frequency dimension.
+
+    The index is None if the frequency coordinate does not contain zero.
+    """
+    if freq_name is None:
+        if freq_ax is None:
+            raise ValueError("need freq_name or freq_ax to find the frequency dimension")
+        freq_name = data.dims[freq_ax]
+    if freq_name in data.coords:
+        zero = np.flatnonzero(data[freq_name].values == 0)
+        nzero = int(zero[0]) if zero.size else None
+    else:
+        nzero = data.sizes[freq_name] // 2  # no coordinate: assume a centered axis
+    return data.dims.index(freq_name), freq_name, nzero
 
 
 def simple_smooth_kernel():
@@ -146,33 +161,20 @@ def smooth_wavefreq(data, kern=None, nsmooth=None, freq_ax=None, freq_name=None)
     """Apply a convolution of (data,kern) nsmooth times.
     The convolution is applied separately to the positive and negative frequencies.
     Either the name (freq_name: str) or axis index (freq_ax: int) of frequency is required, with the name preferred.
+
+    data must be 2-D (wavenumber and frequency, in either order). For the output of
+    spacetime_power(..., dosymmetries=True), smooth each component or their mean.
+    The zero frequency, located from the frequency coordinate, is left unsmoothed.
     """
     assert isinstance(data, xr.DataArray)
     if kern is None:
         kern = simple_smooth_kernel()
     if nsmooth is None:
         nsmooth = 20
-    if freq_name is not None:
-        axnum = list(data.dims).index(freq_name)
-        nzero = (
-            data.sizes[freq_name] // 2
-        )  # <-- THIS IS SUPPOSED TO BE THE INDEX AT FREQ==0.0
-    elif freq_ax is not None:
-        axnum = freq_ax
-        nzero = data.shape[freq_ax] // 2
-    else:
-        raise ValueError(
-            "smooth_wavefreq needs to know how to find frequency dimension."
-        )
-    smth1pass = convolvePosNeg(
-        data, kern, axnum, nzero
-    )  # this is a custom function to skip 0-frequency (mean)
-    # note: the convolution is strictly 2D and the boundary condition is symmetric --> if kernel is normalized, preserves the sum.
-    smth1pass = xr.DataArray(
-        smth1pass, dims=data.dims, coords=data.coords
-    )  # ~copy_metadata
-    # repeat smoothing many times:
-    smthNpass = smth1pass.values.copy()
+    axnum, _, nzero = _freq_axis(data, freq_name, freq_ax)
+    # convolvePosNeg skips the 0-frequency (mean). The convolution is strictly 2D and
+    # the boundary condition is symmetric --> if kernel is normalized, preserves the sum.
+    smthNpass = data.values.copy()
     for i in range(nsmooth):
         smthNpass = convolvePosNeg(smthNpass, kern, axnum, nzero)
     return xr.DataArray(smthNpass, dims=data.dims, coords=data.coords)
@@ -193,7 +195,9 @@ def smooth_wavefreq_frequency_dependent(data, kern=None, freq_bands=None, nsmoot
         Smoothing kernel. If None, uses simple_smooth_kernel() (default: None)
     freq_bands : list of float, optional
         Frequency band boundaries in cpd. Default: [0.0, 0.2, 0.5, 2.0]
-        Creates bands: [0.0-0.2), [0.2-0.5), [0.5-2.0]
+        Creates bands: [0.0-0.2), [0.2-0.5), [0.5-2.0)
+        The first and last bands are open-ended: frequencies below the first
+        boundary or at/above the last one belong to the first and last band.
     nsmooth_bands : list of int, optional
         Number of smoothing passes for each frequency band.
         Default: [100, 50, 20] (more smoothing at low frequencies)
@@ -254,18 +258,8 @@ def smooth_wavefreq_frequency_dependent(data, kern=None, freq_bands=None, nsmoot
         )
 
     # Get frequency dimension info
-    if freq_name is not None:
-        axnum = list(data.dims).index(freq_name)
-        nzero = data.sizes[freq_name] // 2  # Index at freq == 0.0
-        freq_coord = data[freq_name].values
-    elif freq_ax is not None:
-        axnum = freq_ax
-        nzero = data.shape[freq_ax] // 2
-        freq_coord = data.coords[data.dims[freq_ax]].values
-    else:
-        raise ValueError(
-            "smooth_wavefreq_frequency_dependent needs freq_name or freq_ax"
-        )
+    axnum, freq_name, nzero = _freq_axis(data, freq_name, freq_ax)
+    freq_coord = data[freq_name].values
 
     # Sort bands by number of smoothing passes (ascending)
     # This allows us to apply smoothing incrementally
@@ -273,11 +267,8 @@ def smooth_wavefreq_frequency_dependent(data, kern=None, freq_bands=None, nsmoot
 
     # Create mapping of frequency index to target smoothing passes
     freq_abs = np.abs(freq_coord)
-    target_smoothing = np.zeros(len(freq_coord), dtype=int)
-
-    for i, (f_low, f_high) in enumerate(zip(freq_bands[:-1], freq_bands[1:])):
-        band_mask = (freq_abs >= f_low) & (freq_abs < f_high)
-        target_smoothing[band_mask] = nsmooth_bands[i]
+    # digitize on the interior boundaries, so the first and last bands are open-ended
+    target_smoothing = np.asarray(nsmooth_bands)[np.digitize(freq_abs, freq_bands[1:-1])]
 
     # Initialize with input data
     result = data.values.copy()
@@ -285,6 +276,7 @@ def smooth_wavefreq_frequency_dependent(data, kern=None, freq_bands=None, nsmoot
     # Apply smoothing incrementally
     # Start with minimum smoothing, then add more for bands that need it
     smoothing_levels = sorted(set(nsmooth_bands))
+    saved_states = {}
 
     for level_idx, current_level in enumerate(smoothing_levels):
         if level_idx == 0:
@@ -310,8 +302,6 @@ def smooth_wavefreq_frequency_dependent(data, kern=None, freq_bands=None, nsmoot
                 slc = [slice(None)] * result.ndim
                 slc[axnum] = freq_mask
                 # Store this in a temporary array for later restoration
-                if level_idx == 0:
-                    saved_states = {}
                 saved_states[current_level] = result[tuple(slc)].copy()
 
     # Now restore the saved states for frequencies that needed less smoothing
@@ -383,18 +373,10 @@ def estimate_background_parametric(data, method='polynomial', poly_degree=3,
     assert isinstance(data, xr.DataArray), "Input must be xarray.DataArray"
 
     # Get frequency dimension info
-    if freq_name is not None:
-        axnum = list(data.dims).index(freq_name)
-        nzero = data.sizes[freq_name] // 2
-        freq_coord = data[freq_name].values
-        freq_dim_name = freq_name
-    elif freq_ax is not None:
-        axnum = freq_ax
-        nzero = data.shape[freq_ax] // 2
-        freq_dim_name = data.dims[freq_ax]
-        freq_coord = data.coords[freq_dim_name].values
-    else:
-        raise ValueError("Need freq_name or freq_ax")
+    axnum, freq_dim_name, nzero = _freq_axis(data, freq_name, freq_ax)
+    freq_coord = data[freq_dim_name].values
+    if nzero is None:
+        nzero = slice(0, 0)  # no zero frequency: the fits then set no row to NaN
 
     # Get wavenumber dimension (assume it's the other dimension for 2D data)
     wn_dim_idx = 1 - axnum  # For 2D: if freq is dim 0, wn is dim 1, and vice versa
@@ -739,76 +721,59 @@ def resolveWavesHayashi(varfft: xr.DataArray, nDayWin: int, spd: int) -> xr.Data
 
     # local variables : dimvf, numlon, N, varspacetime, pee, wave, freq
 
-    logging.debug(f"[Hayashi] nDayWin: {nDayWin}, spd: {spd}")
+    logger.debug(f"[Hayashi] nDayWin: {nDayWin}, spd: {spd}")
     dimnames = varfft.dims
     dimvf = varfft.shape
     mlon = len(varfft["wavenumber"])  # number of longitudes = numer of wavenumbers
     N = len(varfft["frequency"])
     k_dim_index = dimnames.index("wavenumber")
     f_dim_index = dimnames.index("frequency")
-    logging.info(
+    logger.info(
         f"[Hayashi] input dims is {dimnames}, {dimvf} || Input dtype: {varfft.dtype = }"
     )
-    logging.info(f"[Hayashi] input coords is {varfft.coords}")
-    logging.debug(
+    logger.info(f"[Hayashi] input coords is {varfft.coords}")
+    logger.debug(
         f"[Hayashi] wavenumber axis is {k_dim_index}, frequency axis is {f_dim_index}"
     )
     if len(dimnames) != len(varfft.coords):
-        logging.error("The size of varfft.coords is incorrect.")
+        logger.error("The size of varfft.coords is incorrect.")
         raise ValueError("STOP")
 
-    nshape = list(dimvf)
-    # wavenumbers -mlon//2 ... mlon//2: mlon+1 values if mlon is even (the Nyquist
-    # wavenumber appears at both ends), mlon values if it is odd (no Nyquist).
-    nshape[k_dim_index] = 2 * (mlon // 2) + 1
-    nshape[f_dim_index] += 1
-    logging.debug(f"[Hayashi] The nshape ends up being {nshape}")
     # this is a reordering, use Ellipsis to allow arbitrary number of dimensions,
     # but we insist that the wavenumber and frequency dims are rightmost.
-    # we will fill the new array in increasing order (arbitrary choice)
-    varspacetime = np.full(nshape, np.nan, dtype=type(varfft))
-    # first two are the negative wavenumbers (westward),
-    # second two are the positive wavenumbers (eastward)
-    logging.debug(
-        f"[Hayashi] Assign values into array. Notable numbers: mlon//2={mlon//2}, N//2={N//2}"
-    )
-    varspacetime[..., 0 : mlon // 2, 0 : N // 2] = varfft[
-        ..., mlon // 2 : 0 : -1, N // 2 :
-    ]  # neg.k, pos.w
-    varspacetime[..., 0 : mlon // 2, N // 2 :] = varfft[
-        ..., mlon // 2 : 0 : -1, 0 : N // 2 + 1
-    ]  # neg.k,
-    varspacetime[..., mlon // 2 :, 0 : N // 2 + 1] = varfft[
-        ..., 0 : mlon // 2 + 1, N // 2 :: -1
-    ]  # assign eastward & neg.freq.
-    varspacetime[..., mlon // 2 :, N // 2 + 1 :] = varfft[
-        ..., 0 : mlon // 2 + 1, -1 : N // 2 - 1 : -1
-    ]  # assign eastward & pos.freq.
-    logging.debug(f"[Hayashi] Shape after reordering: {varspacetime.shape}")
-    logging.debug(f"[Hayashi] Sum after reordering: {varspacetime.sum()}")
+    # Output wavenumbers are -mlon//2 ... mlon//2 and output frequencies are
+    # -N//2 ... N//2 cycles per segment. For even sizes the Nyquist value appears
+    # at both ends; for odd sizes there is no Nyquist.
+    kmax = mlon // 2
+    nfreq = np.arange(-(N // 2), N // 2 + 1)
+    vals = varfft.values
+    # negative wavenumbers (westward for positive frequency): fft (k, w) -> (-k, w)
+    west = vals[..., kmax:0:-1, :][..., nfreq % N]
+    # positive wavenumbers (eastward for positive frequency): fft (k, -w) -> (k, w)
+    east = vals[..., : kmax + 1, :][..., (-nfreq) % N]
+    varspacetime = np.concatenate([west, east], axis=-2)
+    logger.debug(f"[Hayashi] Shape after reordering: {varspacetime.shape}")
+    logger.debug(f"[Hayashi] Sum after reordering: {varspacetime.sum()}")
     #  Create the real power spectrum pee = sqrt(real^2+imag^2)^2
-    logging.debug(
+    logger.debug(
         f"[Hayashi] calculate power by absolute value (i.e. sqrt(real**2 + imag**2))and squaring."
     )
     pee = (np.abs(varspacetime)) ** 2
-    logging.debug(
+    logger.debug(
         f"[Hayashi] sum of pee {pee.sum()}. Type of pee: {type(pee)} Dtype: {pee.dtype}"
     )
-    logging.debug(f"[Hayashi] put into DataArray")
+    logger.debug(f"[Hayashi] put into DataArray")
     # add meta data for use upon return
     wave = np.arange(-(mlon // 2), (mlon // 2) + 1, 1, dtype=int)
-    freq = (
-        np.linspace(-1 * nDayWin * spd / 2, nDayWin * spd / 2, (nDayWin * spd) + 1)
-        / nDayWin
-    )
+    freq = nfreq / nDayWin
 
-    logging.debug(f"[Hayashi] freq size is {freq.shape}.")
+    logger.debug(f"[Hayashi] freq size is {freq.shape}.")
     odims = list(dimnames)
     odims[-2] = "wavenumber"
     odims[-1] = "frequency"
     ocoords = {}
     for c in varfft.coords:
-        logging.debug(f"[hayashi] working on coordinate {c}")
+        logger.debug(f"[hayashi] working on coordinate {c}")
         if (c != "wavenumber") and (c != "frequency"):
             ocoords[c] = varfft[c]
         elif c == "wavenumber":
@@ -818,7 +783,7 @@ def resolveWavesHayashi(varfft: xr.DataArray, nDayWin: int, spd: int) -> xr.Data
     pee = xr.DataArray(pee, dims=odims, coords=ocoords)
     z = pee.copy()
     z.loc[{"frequency": 0}] = np.nan
-    logging.debug(f"[Hayashi] Sum at the end (removing zero freq): {z.sum().item()}")
+    logger.debug(f"[Hayashi] Sum at the end (removing zero freq): {z.sum().item()}")
     return pee
 
 
@@ -830,10 +795,12 @@ def split_hann_taper(series_length, fraction):
     XTAPER = (X - X.mean())*series_taper + X.mean()
     """
     npts = int(np.rint(fraction * series_length))  # total size of taper
-    taper = np.hanning(npts)
+    half = npts // 2  # points tapered at each end
     series_taper = np.ones(series_length)
-    series_taper[0 : npts // 2 + 1] = taper[0 : npts // 2 + 1]
-    series_taper[-npts // 2 + 1 :] = taper[npts // 2 + 1 :]
+    if half:  # fraction of 0 (or less than 2 points) is no taper
+        taper = np.hanning(npts)
+        series_taper[:half] = taper[:half]
+        series_taper[-half:] = taper[-half:]
     return series_taper
 
 
@@ -852,12 +819,13 @@ def spacetime_power(
 ):
     """Perform space-time spectral decomposition and return power spectrum following Wheeler-Kiladis approach.
 
-    data: an xarray DataArray to be analyzed; needs to have (time, lat, lon) dimensions.
+    data: an xarray DataArray to be analyzed; needs to have time, lat and lon dimensions
+          (in any order) and no missing values.
     segsize: integer denoting the size of time samples that will be decomposed (typically about 96)
     noverlap: integer denoting the number of days of overlap from one segment to the next
     spd: sampling rate, in "samples per day" (e.g. daily=1, 6-houry=4)
 
-    latitude_bounds: a tuple of (southern_extent, northern_extent) to reduce data size.
+    latitude_bounds: a pair (southern_extent, northern_extent) to reduce data size.
 
     dosymmetries: if True, follow NCL convention of putting symmetric component in SH, antisymmetric in NH
                   If True, the function returns a DataArray with a `component` dimension.
@@ -889,8 +857,8 @@ def spacetime_power(
     Method
     ------
         1. Subsample in latitude if latitude_bounds is specified.
-        2. Detrend the data (but keeps the mean value, as in NCL)
-        3. High-pass filter if rmvLowFrq is True
+        2. If rmvLowFrq is True, detrend the data (but keep the mean value, as in NCL)
+        3. and high-pass filter it.
         4. Construct symmetric/antisymmetric array if dosymmetries is True.
         5. Construct overlapping window view of data.
         6. Detrend the segments (strange enough, removing mean).
@@ -906,6 +874,13 @@ def spacetime_power(
         and divide raw spectra by smooth background to obtain "significant" spectral power.
 
     """
+
+    # everything below works on (time, lat, lon), by axis number
+    data = data.transpose("time", "lat", "lon")
+    if data.isnull().any():
+        raise ValueError(
+            "spacetime_power cannot handle missing values; fill or interpolate them first."
+        )
 
     # convert from days to time steps
     segsize = spd*segsize
@@ -926,42 +901,28 @@ def spacetime_power(
             )
 
     if latitude_bounds is not None:
-        assert isinstance(latitude_bounds, tuple)
-        data = data.sel(
-            lat=slice(*latitude_bounds)
-        )  # CAUTION: is this a mutable argument?
-        logging.info(f"Data reduced by latitude bounds. Size is {data.sizes}")
-        slat = latitude_bounds[0]
-        nlat = latitude_bounds[1]
-    else:
-        slat = data["lat"].min().item()
-        nlat = data["lat"].max().item()
+        slat, nlat = sorted(latitude_bounds)
+        # sort so the slice also works for latitudes ordered north to south
+        data = data.sortby("lat").sel(lat=slice(slat, nlat))
+        if data.sizes["lat"] == 0:
+            raise ValueError(f"No latitudes between {slat} and {nlat}.")
+        logger.info(f"Data reduced by latitude bounds. Size is {data.sizes}")
 
     # "Remove dominant signals"
 
-    # "detrend" the data, including removing the mean (uses scipy.signal.detrend):
-    #  --> ncl version keeps the mean:
-    xmean = data.mean(dim="time")
-    xdetr = detrend(data.values, axis=0, type="linear")
-    xdetr = xr.DataArray(xdetr, dims=data.dims, coords=data.coords)
-    xdetr += xmean  # put the mean back in
-    # --> Tested and confirmed that this approach gives same answer as NCL
-
-    # field testing it: pass
-    # if not(hasattr(xdetr, "name")) or (not isinstance(xdetr.name, str) ):
-    #     xdetr.name = "detrended"
-    # xdetr.to_netcdf("/Users/brianpm/Documents/pout_0_detrend.nc")
-
     # filter low-frequencies
     if rmvLowFrq:
+        # "detrend" the data (uses scipy.signal.detrend), but keep the mean, as NCL does.
+        # Only needed for the filter: without it, the linear detrend of each segment
+        # (below) removes any linear trend anyway.
+        xmean = data.mean(dim="time")
+        xdetr = detrend(data.values, axis=0, type="linear")
+        xdetr = xr.DataArray(xdetr, dims=data.dims, coords=data.coords)
+        xdetr += xmean  # put the mean back in
+        # --> Tested and confirmed that this approach gives same answer as NCL
         # segsize is in time steps here, so this is 1 / (segment length in days)
         data = rmvAnnualCycle(xdetr, spd, spd / segsize)
-    # --> Tested and confirmed that this function gives same answer as NCL
-    # testing: pass -- indistinguisable from file produced by NCL
-    # data.name = "filtered"
-    # data.to_netcdf("/Users/brianpm/Documents/pout_1_filtered.nc")
-
-    # NOTE: we have altered "data" to be detrended & filtered at this point
+        # --> Tested and confirmed that this function gives same answer as NCL
 
     dimsizes = data.sizes  # dict
     lon_size = dimsizes["lon"]
@@ -970,10 +931,10 @@ def spacetime_power(
     if dosymmetries:
         data = decompose2SymAsym(data)
     # testing: pass -- Gets the same result as NCL.
-    logging.debug(
+    logger.debug(
         f"[spacetime_power] data shape after removing low frequencies: {data.shape}"
     )
-    logging.debug(
+    logger.debug(
         f"[spacetime_power] variance of data before windowing: {np.var(data).item()}"
     )
 
@@ -987,38 +948,19 @@ def spacetime_power(
     x_win = x_roll.construct("segments")
     x_win = x_win.isel(time=slice(segsize - 1, None, segsize - noverlap))
 
-    logging.debug(f"[spacetime_power] x_win shape is {x_win.shape}")
-    # Additional detrend for each segment:
-    if np.logical_not(np.any(np.isnan(x_win))):
-        logging.info("No missing, so use simplest segment detrend.")
-        x_win_detr = detrend(
-            x_win.values, axis=-1, type="linear"
-        )  # <-- missing data makes this not work
-        x_win = xr.DataArray(x_win_detr, dims=x_win.dims, coords=x_win.coords)
-    else:
-        logging.warning(
-            "EXTREME WARNING -- This method to detrend with missing values present does not quite work, probably need to do interpolation instead."
-        )
-        logging.warning(
-            "There are missing data in x_win, so have to try to detrend around them."
-        )
-        x_win_cp = x_win.values.copy()
-        logging.info(
-            f"[spacetime_power] x_win_cp windowed data has shape {x_win_cp.shape} \n \t It is a numpy array, copied from x_win which has dims: {x_win.sizes} \n \t ** about to detrend this in the rightmost dimension."
-        )
-        x_win_cp[np.logical_not(np.isnan(x_win_cp))] = detrend(
-            x_win_cp[np.logical_not(np.isnan(x_win_cp))]
-        )
-        x_win = xr.DataArray(x_win_cp, dims=x_win.dims, coords=x_win.coords)
-    logging.debug(
+    logger.debug(f"[spacetime_power] x_win shape is {x_win.shape}")
+    # Additional detrend for each segment (there are no missing values, checked above):
+    x_win_detr = detrend(x_win.values, axis=-1, type="linear")
+    x_win = xr.DataArray(x_win_detr, dims=x_win.dims, coords=x_win.coords)
+    logger.debug(
         f"[spacetime_power] x_win variance of segments: {np.var(x_win, axis=(1,2,3)).values}"
     )
     # 3. Taper in time to make the signal periodic, as required for FFT.
     # taper = np.hanning(segsize)  # WK seem to use some kind of stretched out hanning window; unclear if it matters
-    taper = split_hann_taper(segsize, time_taper)  # default 0.1 replicates NCL's
+    taper = split_hann_taper(segsize, time_taper)  # default 0.1 is close to NCL's 10% taper
     x_wintap = x_win * taper  # would do XTAPER = (X - X.mean())*series_taper + X.mean()
     # But since we have removed the mean, taper going to 0 is equivalent to taper going to the mean.
-    logging.debug(
+    logger.debug(
         f"[spacetime_power] x_wintap variance of segments: {np.var(x_wintap, axis=(1,2,3)).values}"
     )
 
@@ -1046,13 +988,13 @@ def spacetime_power(
     # Nt = segsize
     # print(f"{dlon = }, {dt = }, {Nlon = }, {Nt = }")
     # psd = (np.abs(z)**2) * dlon * dt * (Nlon * Nt)
-    # logging.debug(f"{psd.shape = }")
+    # logger.debug(f"{psd.shape = }")
     # variance = np.var(x_wintap, axis=(2,3))
-    # logging.debug(f"VARIANCE ARRAY IS LEFT AS: {variance.shape = }")
+    # logger.debug(f"VARIANCE ARRAY IS LEFT AS: {variance.shape = }")
     # kx = np.fft.fftfreq(Nlon, dlon)
     # ky = np.fft.fftfreq(Nt, dt)
     # psd_integral = np.sum(psd, axis=(2,3))* (kx[1]-kx[0]) * (ky[1]-ky[0])
-    # logging.debug(f"PSD_INTEGRAL SHAPE: {psd_integral.shape}")
+    # logger.debug(f"PSD_INTEGRAL SHAPE: {psd_integral.shape}")
     # print(f"Variance of data (0,0): {variance[0,0]} -- Integral of spectrum: {psd_integral[0,0]}")
 
     # z has both positive & negative frequencies : usually you'd take the positive in each dimension and double it
@@ -1122,17 +1064,15 @@ def spacetime_power(
         z_final = xr.concat([z_symmetric, z_antisymmetric], "component")
         z_final = z_final.assign_coords({"component": ["symmetric", "antisymmetric"]})
     else:
-        lat = z_pee["lat"]
-        lat_inds = np.argwhere(((lat <= nlat) & (lat >= slat)).values).squeeze()
-        z_final = z_pee.isel(lat=lat_inds).mean(dim="time")
+        z_final = z_pee.mean(dim="time")
         z_final = _apply_lat_aggregation(z_final, lataggreg)
     return z_final
 
 def _apply_lat_aggregation(d, lataggreg):
     if lataggreg == 'sum':
-        r = d.sum(dim='lat').squeeze()
+        r = d.sum(dim='lat')
     elif lataggreg == 'mean':
-        r = d.mean(dim='lat').squeeze()
+        r = d.mean(dim='lat')
     else:
         raise ValueError(f"lataggreg set to {lataggreg}, must be `mean` or `sum`")
     return r
@@ -1156,8 +1096,9 @@ def genDispersionCurves(nWaveType=6, nPlanetaryWave=50, rlat=0, Ahe=[50, 25, 12]
     notes:
         The outputs contain both symmetric and antisymmetric waves. In the case of
         nWaveType == 6:
-        0,1,2 are (ASYMMETRIC) "MRG", "IG", "EIG" (mixed rossby gravity, inertial gravity, equatorial inertial gravity)
-        3,4,5 are (SYMMETRIC) "Kelvin", "ER", "IG" (Kelvin, equatorial rossby, inertial gravity)
+        0,1,2 are (ASYMMETRIC) "MRG", "EIG", "IG" (mixed rossby gravity, n=0 eastward inertial gravity, n=2 inertial gravity)
+        3,4,5 are (SYMMETRIC) "ER", "Kelvin", "IG" (n=1 equatorial rossby, Kelvin, n=1 inertial gravity)
+        The second dimension follows the order of Ahe.
     """
     nEquivDepth = len(Ahe)  # this was an input originally, but I don't know why.
     pi = np.pi
@@ -1258,12 +1199,13 @@ def genDispersionCurves(nWaveType=6, nPlanetaryWave=50, rlat=0, Ahe=[50, 25, 12]
                 # R    = L #<-- this seemed unnecessary, I just changed R to L in Rdeg
                 # Rdeg = (180.*L)/(pi*6.37e6) # And it doesn't get used.
 
-                Apzwn[ww - 1, ed - 1, wn - 1] = s
+                # ed is already 0-based (from enumerate), unlike ww and wn
+                Apzwn[ww - 1, ed, wn - 1] = s
                 if deif != fillval:
                     # P = 2.*pi/(eif*24.*60.*60.) # not sure why we would re-calculate now
-                    Afreq[ww - 1, ed - 1, wn - 1] = 1.0 / P
+                    Afreq[ww - 1, ed, wn - 1] = 1.0 / P
                 else:
-                    Afreq[ww - 1, ed - 1, wn - 1] = fillval
+                    Afreq[ww - 1, ed, wn - 1] = fillval
     return Afreq, Apzwn
 
 

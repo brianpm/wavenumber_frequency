@@ -1,0 +1,128 @@
+"""Checks of input handling and indexing in wavenumber_frequency_functions.
+
+Dimension order, latitude selection, missing values, odd segment lengths, tapers,
+the zero-frequency row in the smoothing functions, and the order of the dispersion curves.
+
+Each check prints one ``PASS/FAIL`` line; exit status is nonzero if any fail.
+"""
+import logging
+import sys
+from pathlib import Path
+
+import numpy as np
+import xarray as xr
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # the modules are in the repo root
+
+root_level = logging.getLogger().level
+import wavenumber_frequency_functions as wf
+
+FAIL = 0
+
+
+def report(name, ok, metric=""):
+    global FAIL
+    FAIL += not ok
+    print(f"[{'PASS' if ok else 'FAIL'}] {name}: {metric}")
+
+
+def raises(fn, text):
+    """True if fn() raises a ValueError whose message contains text."""
+    try:
+        fn()
+    except ValueError as err:
+        return text in str(err)
+    return False
+
+
+report("import_leaves_root_logger_alone",
+       logging.getLogger().level == root_level and not logging.getLogger().handlers)
+
+rng = np.random.default_rng(0)
+NT, NLON = 400, 72
+LATS = np.arange(-15, 16, 2.5)
+data = xr.DataArray(rng.standard_normal((NT, LATS.size, NLON)), dims=("time", "lat", "lon"),
+                    coords={"time": np.arange(NT), "lat": LATS, "lon": np.arange(NLON) * 360 / NLON})
+ref = wf.spacetime_power(data)
+report("output_is_float", ref.dtype == np.float64, str(ref.dtype))
+
+# --- dimension order and latitude handling
+for order in (("time", "lon", "lat"), ("lat", "lon", "time")):
+    report(f"dim_order_{'_'.join(order)}", np.allclose(wf.spacetime_power(data.transpose(*order)), ref))
+moved = wf.rmvAnnualCycle(data.transpose("lat", "time", "lon"), 1, 1 / 96).transpose(*data.dims)
+report("rmvAnnualCycle_time_not_first", np.allclose(moved, wf.rmvAnnualCycle(data, 1, 1 / 96)))
+
+inner = wf.spacetime_power(data.sel(lat=slice(-10, 10)))
+north_to_south = data.isel(lat=slice(None, None, -1))
+report("latitude_bounds_north_to_south",
+       np.allclose(wf.spacetime_power(north_to_south, latitude_bounds=(-10, 10)), inner))
+report("latitude_bounds_list", np.allclose(wf.spacetime_power(data, latitude_bounds=[-10, 10]), inner))
+report("latitude_bounds_empty_raises",
+       raises(lambda: wf.spacetime_power(data, latitude_bounds=(40, 50)), "No latitudes"))
+one = wf.spacetime_power(data.sel(lat=[0.0]))
+report("single_latitude", one.dims == ("wavenumber", "frequency"), str(one.dims))
+
+# --- missing values
+holed = data.copy()
+holed[5, 2, 3] = np.nan
+report("missing_values_raise", raises(lambda: wf.spacetime_power(holed), "missing values"))
+
+# --- the whole-record detrend only matters for the low-frequency filter
+report("linear_trend_removed", np.allclose(wf.spacetime_power(data + 0.01 * data.time), ref))
+
+# --- odd number of samples per segment: a wave of 5 cycles per 95-day segment, eastward at k=3
+t = np.arange(NT)[:, None, None]
+lon = np.deg2rad(data.lon.values)[None, None, :]
+wave = data.copy(data=np.cos(3 * lon - 2 * np.pi * 5 / 95 * t) * np.ones((1, LATS.size, 1)))
+odd = wf.spacetime_power(wave, segsize=95, noverlap=60)
+pos = odd.sel(frequency=slice(1e-9, None))
+peak = pos.where(pos == pos.max(), drop=True)
+ok = (odd.sizes["frequency"] == 95 and int(peak.wavenumber[0]) == 3
+      and np.isclose(float(peak.frequency[0]), 5 / 95)
+      and np.allclose(odd.values, odd.values[::-1, ::-1]))
+report("odd_segment_length", ok,
+       f"{odd.sizes['frequency']} frequencies, peak k={int(peak.wavenumber[0])}, f={float(peak.frequency[0]):.4f}")
+
+# --- tapers
+ok = all(np.allclose(wf.split_hann_taper(n, f), wf.split_hann_taper(n, f)[::-1])
+         for n in (95, 96) for f in (0.0, 0.02, 0.1, 0.5, 1.0))
+report("taper_symmetric", ok)
+report("taper_zero_is_no_taper", np.array_equal(wf.split_hann_taper(96, 0.0), np.ones(96)))
+report("taper_full_is_hann", np.allclose(wf.split_hann_taper(96, 1.0), np.hanning(96))
+       and np.allclose(wf.split_hann_taper(95, 1.0), np.hanning(95)))
+report("time_taper_zero_runs", wf.spacetime_power(data, time_taper=0).shape == ref.shape)
+
+# --- smoothing: only the zero-frequency row is left alone, wherever it is
+positive = ref.sel(frequency=slice(0, None))
+smooth = wf.smooth_wavefreq(positive, nsmooth=5, freq_name="frequency")
+same = [float(f) for f in positive.frequency.values
+        if np.allclose(smooth.sel(frequency=f), positive.sel(frequency=f))]
+report("smooth_positive_frequencies", same == [0.0], f"unsmoothed rows at frequency {same}")
+no_zero = ref.sel(frequency=slice(0.05, None))
+smooth = wf.smooth_wavefreq(no_zero, nsmooth=5, freq_name="frequency")
+report("smooth_without_zero_frequency", not np.isclose(smooth, no_zero).all(axis=0).any())
+report("smooth_nsmooth_counts_passes",
+       np.array_equal(wf.smooth_wavefreq(ref, nsmooth=0, freq_name="frequency"), ref, equal_nan=True))
+
+# --- frequency-dependent smoothing
+cut = ref.sel(frequency=slice(-0.4, 0.4))  # no frequency falls in the last default band
+report("freq_dependent_empty_band",
+       wf.smooth_wavefreq_frequency_dependent(cut, freq_name="frequency").shape == cut.shape)
+# 6-hourly spectrum: the Nyquist row (2 cpd) is on the last band boundary and belongs to that band
+spec = xr.DataArray(rng.random((73, 385)), dims=("wavenumber", "frequency"),
+                    coords={"wavenumber": np.arange(-36, 37), "frequency": np.linspace(-2, 2, 385)})
+passes = {n: wf.smooth_wavefreq_frequency_dependent(spec, freq_name="frequency", nsmooth_bands=[n, n, n])
+          for n in (1, 3)}
+mixed = wf.smooth_wavefreq_frequency_dependent(spec, freq_name="frequency", nsmooth_bands=[3, 2, 1])
+report("freq_dependent_nyquist_in_last_band",
+       np.allclose(mixed.isel(frequency=-1), passes[1].isel(frequency=-1))
+       and not np.allclose(mixed.isel(frequency=-1), passes[3].isel(frequency=-1)))
+
+# --- dispersion curves follow the order of Ahe; index 4 is the Kelvin wave, frequency = k c
+depths = [50, 25, 12]
+freq, wavenum = wf.genDispersionCurves(Ahe=depths)
+k = wavenum[4, :, 0] / wf.radius  # [rad/m] at the equator
+found = (freq[4, :, 0] * 2 * np.pi / 86400 / k) ** 2 / wf.g
+report("dispersion_depth_order", np.allclose(found, depths), f"Kelvin equivalent depths {np.round(found, 2)}")
+
+sys.exit(FAIL != 0)
