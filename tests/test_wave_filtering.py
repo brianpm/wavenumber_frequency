@@ -321,7 +321,7 @@ def check_dispersion_mask_direction():
 # ─── Checks: dispersion-bounded boxes ────────────────────────────────────────
 def check_dispersion_curves():
     """dispersion_freq_cpd vs numpy roots of each wave's shallow-water polynomial in omega."""
-    g, radius, omega = 9.80616, 6.37122e6, 7.292e-5
+    from wavenumber_frequency_functions import g, radius, omega  # the constants both modules use
     beta = 2 * omega / radius
     worst = 0.0
     for he in (8.0, 90.0):

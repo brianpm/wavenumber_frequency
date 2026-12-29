@@ -21,6 +21,8 @@ import numpy as np
 import xarray as xr
 from scipy.signal import detrend as _detrend
 
+import wavenumber_frequency_functions as _wkf
+
 
 # Rios-Berrios et al. 2022 §2.2.2 — exact filter boxes
 RIOS_BERRIOS_FILTERS: Mapping[str, Mapping] = {
@@ -31,10 +33,6 @@ RIOS_BERRIOS_FILTERS: Mapping[str, Mapping] = {
     # Overlaps advective (k=4-10, T=3-9.6 d) intentionally — consistent with existing filter design.
     "mrg":       dict(k_range=(1, 10),  period_range=(3.0, 9.6),  direction="westward"),
 }
-
-
-def _axis_index(da: xr.DataArray, name: str) -> int:
-    return da.dims.index(name)
 
 
 def _select_lats(data: xr.DataArray, lat_bounds) -> xr.DataArray:
@@ -62,7 +60,7 @@ def prepare_for_filter(
     if "time" not in data.dims:
         raise ValueError(f"input must have a 'time' dim; got {data.dims}")
 
-    time_axis = _axis_index(data, "time")
+    time_axis = data.dims.index("time")
     n_time = data.sizes["time"]
     arr = data.values.astype(np.float64, copy=True)
     if np.isnan(arr).any():
@@ -97,8 +95,8 @@ def fft_spacetime(data_padded: xr.DataArray, spd: float) -> xr.DataArray:
     for d in ("time", "lon"):
         if d not in data_padded.dims:
             raise ValueError(f"input must have '{d}' dim; got {data_padded.dims}")
-    t_ax = _axis_index(data_padded, "time")
-    x_ax = _axis_index(data_padded, "lon")
+    t_ax = data_padded.dims.index("time")
+    x_ax = data_padded.dims.index("lon")
 
     nt = data_padded.sizes["time"]
     nx = data_padded.sizes["lon"]
@@ -110,17 +108,10 @@ def fft_spacetime(data_padded: xr.DataArray, spd: float) -> xr.DataArray:
     wavenumber = np.rint(wavenumber).astype(np.int64)
 
     # Replace time/lon coords with frequency/wavenumber
-    new_dims = tuple(("frequency" if d == "time" else "wavenumber" if d == "lon" else d)
-                     for d in data_padded.dims)
-    new_coords = {}
-    for d, nd in zip(data_padded.dims, new_dims):
-        if d == "time":
-            new_coords["frequency"] = freq
-        elif d == "lon":
-            new_coords["wavenumber"] = wavenumber
-        else:
-            new_coords[d] = data_padded.coords[d]
-    return xr.DataArray(z, dims=new_dims, coords=new_coords)
+    rename = {"time": "frequency", "lon": "wavenumber"}
+    new_coords = {d: data_padded.coords[d] for d in data_padded.dims if d not in rename}
+    new_coords.update(frequency=freq, wavenumber=wavenumber)
+    return xr.DataArray(z, dims=[rename.get(d, d) for d in data_padded.dims], coords=new_coords)
 
 
 def build_box_mask(
@@ -187,8 +178,8 @@ def apply_mask_ifft(
     Raises if the recovered imaginary part is larger than ``imag_tol`` relative to
     the real-part range — that signals a non-Hermitian mask and a buggy filter.
     """
-    t_ax = _axis_index(fft_data, "frequency")
-    x_ax = _axis_index(fft_data, "wavenumber")
+    t_ax = fft_data.dims.index("frequency")
+    x_ax = fft_data.dims.index("wavenumber")
 
     # Broadcast mask onto fft_data (adds any extra dims like 'lat' automatically).
     # The mask must be on the wavenumbers and frequencies of fft_data exactly.
@@ -204,18 +195,11 @@ def apply_mask_ifft(
             f"(real range {real_range:.3e}) — mask likely not Hermitian symmetric"
         )
 
-    new_dims = tuple(("time" if d == "frequency" else "lon" if d == "wavenumber" else d)
-                     for d in fft_data.dims)
-    # Caller restores the time coord via trim_padding; here we use integer indices.
-    coords = {}
-    for d, nd in zip(fft_data.dims, new_dims):
-        if d == "frequency":
-            coords["time"] = np.arange(fft_data.sizes["frequency"])
-        elif d == "wavenumber":
-            coords["lon"] = np.arange(fft_data.sizes["wavenumber"])
-        else:
-            coords[d] = fft_data.coords[d]
-    return xr.DataArray(y.real, dims=new_dims, coords=coords)
+    # Caller restores the time and lon coords via trim_padding; here they are integer indices.
+    rename = {"frequency": "time", "wavenumber": "lon"}
+    coords = {d: fft_data.coords[d] for d in fft_data.dims if d not in rename}
+    coords.update(time=np.arange(fft_data.sizes["frequency"]), lon=np.arange(fft_data.sizes["wavenumber"]))
+    return xr.DataArray(y.real, dims=[rename.get(d, d) for d in fft_data.dims], coords=coords)
 
 
 def trim_padding(
@@ -307,11 +291,12 @@ def wave_variance(
 
     total_var = float(((merid - merid.mean(dim="time")) ** 2).mean().values)
 
+    padded, n_orig = prepare_for_filter(merid, pad_zeros=pad_zeros, detrend=detrend)
+    z = fft_spacetime(padded, spd=spd)
     var_by_type = []
     for wt in wave_types:
-        f = filter_wave(
-            merid, wt, spd=spd, pad_zeros=pad_zeros, detrend=detrend, remove_mean=True,
-        )
+        mask = build_box_mask(z.wavenumber, z.frequency, **RIOS_BERRIOS_FILTERS[wt])
+        f = apply_mask_ifft(z, mask).isel(time=slice(0, n_orig))
         var_by_type.append(float((f ** 2).mean().values))  # filtered field has zero mean
 
     out = xr.Dataset(
@@ -346,12 +331,6 @@ def build_dispersion_mask(
     The returned mask is in the numpy.fft.fft2 layout of ``fft_spacetime`` (eastward
     at sign(k)*sign(f) < 0) and is Hermitian, so it can go straight to ``apply_mask_ifft``.
     """
-    from wavenumber_frequency_functions import (
-        kelvin_wave_mask,
-        equatorial_rossby_wave_mask,
-        mrg_wave_mask,
-    )
-
     wn_da = wavenumber if isinstance(wavenumber, xr.DataArray) else xr.DataArray(
         wavenumber, dims=("wavenumber",), coords={"wavenumber": wavenumber},
     )
@@ -359,9 +338,9 @@ def build_dispersion_mask(
         frequency, dims=("frequency",), coords={"frequency": frequency},
     )
     builders = {
-        "kelvin": kelvin_wave_mask,
-        "er": equatorial_rossby_wave_mask,
-        "mrg": mrg_wave_mask,
+        "kelvin": _wkf.kelvin_wave_mask,
+        "er": _wkf.equatorial_rossby_wave_mask,
+        "mrg": _wkf.mrg_wave_mask,
     }
     try:
         builder = builders[wave_type]
@@ -385,7 +364,7 @@ def build_dispersion_mask(
 # MRG from the antisymmetric projection 0.5*(northern mean - southern mean).
 # The advective band has no shallow-water curve and keeps its box.
 
-_G, _R, _OMEGA = 9.80616, 6.37122e6, 7.292e-5
+_G, _R, _OMEGA = _wkf.g, _wkf.radius, _wkf.omega  # gravity, Earth's radius, rotation rate
 _BETA = 2 * _OMEGA / _R
 EQUIV_DEPTH = (8.0, 90.0)  # m, Wheeler & Kiladis (1999)
 
