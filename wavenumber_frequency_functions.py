@@ -1,8 +1,6 @@
 import xarray as xr
 import numpy as np
 from scipy.signal import convolve2d, detrend
-import time
-from contextlib import contextmanager
 import logging
 
 logger = logging.getLogger(__name__)
@@ -11,34 +9,6 @@ logger = logging.getLogger(__name__)
 radius = 6.37122e06  # [m]   average radius of earth
 g = 9.80665  # [m/s] gravity at 45 deg lat used by the WMO
 omega = 7.292e-05  # [1/s] earth's angular vel
-
-
-def helper():
-    """Prints all the functions that are included in this module."""
-    f = [
-        "decompose2SymAsym(arr)",
-        "rmvAnnualCycle(data, spd, fCrit)",
-        "convolvePosNeg(arr, k, dim, boundary_index)",
-        "simple_smooth_kernel()",
-        "smooth_wavefreq(data, kern=None, nsmooth=None, freq_ax=None, freq_name=None)",
-        "resolveWavesHayashi( varfft: xr.DataArray, nDayWin: int, spd: int ) -> xr.DataArray",
-        "split_hann_taper(series_length, fraction)",
-        "spacetime_power(data, segsize=96, noverlap=60, spd=1, latitude_bounds=None, dosymmetries=False, rmvLowFrq=False)",
-        "genDispersionCurves(nWaveType=6, nPlanetaryWave=50, rlat=0, Ahe=[50, 25, 12])",
-    ]
-    [print(fe) for fe in f]
-
-
-@contextmanager
-def optional_timer(enabled=True, name=""):
-    """Optional timer to include for profiling bits of code."""
-    if enabled:
-        start = time.perf_counter()
-        yield
-        elapsed = time.perf_counter() - start
-        print(f"{name} took {elapsed:.6f} seconds")
-    else:
-        yield
 
 
 def decompose2SymAsym(arr):
@@ -79,27 +49,17 @@ def rmvAnnualCycle(data, spd, fCrit):
           To keep the mean here, we need to keep the 0 frequency.
 
     Note: This function reproduces the results from the NCL version.
-
-    Note: Two methods are available, one using fft/ifft and the other rfft/irfft.
-          They both produce output that is indistinguishable from NCL's result.
     """
     dimz = data.sizes
     ntim = dimz["time"]
     time_ax = list(data.dims).index("time")
-    # Method 1: Uses the complex FFT, returns the negative frequencies too, but they
+    # Uses the complex FFT, returns the negative frequencies too, but they
     # should be redundant b/c they are conjugate of positive ones.
     cf = np.fft.fft(data.values, axis=time_ax)
     freq = np.fft.fftfreq(ntim, 1 / spd)  # cycles per day
     low = (freq != 0) & (np.abs(freq) < fCrit)  # keeps the mean
     cf[(slice(None),) * time_ax + (low,)] = 0.0
     z = np.fft.ifft(cf, n=ntim, axis=time_ax)
-    # Method 2: Uses the real FFT. In this case,
-    # cf = np.fft.rfft(data.values, axis=time_ax)
-    # freq = np.linspace(1, (ntim*spd)//2, (ntim*spd)//2) / ntim
-    # fcrit_ndx = np.argwhere(freq < fCrit).max()
-    # if fcrit_ndx > 1:
-    #     cf[1:fcrit_ndx+1, ...] = 0.0
-    # z = np.fft.irfft(cf, n=ntim, axis=0)
     z = xr.DataArray(z.real, dims=data.dims, coords=data.coords)
     return z
 
@@ -261,10 +221,6 @@ def smooth_wavefreq_frequency_dependent(data, kern=None, freq_bands=None, nsmoot
     axnum, freq_name, nzero = _freq_axis(data, freq_name, freq_ax)
     freq_coord = data[freq_name].values
 
-    # Sort bands by number of smoothing passes (ascending)
-    # This allows us to apply smoothing incrementally
-    sorted_indices = np.argsort(nsmooth_bands)
-
     # Create mapping of frequency index to target smoothing passes
     freq_abs = np.abs(freq_coord)
     # digitize on the interior boundaries, so the first and last bands are open-ended
@@ -391,20 +347,17 @@ def estimate_background_parametric(data, method='polynomial', poly_degree=3,
     if method == 'polynomial':
         print(f"  Fitting {poly_degree}-degree 2D polynomial model...")
         background = _fit_polynomial_background(
-            smoothed, wn_coord, freq_coord, poly_degree,
-            axnum, nzero, freq_dim_name, wn_dim_name
+            smoothed, wn_coord, freq_coord, poly_degree, axnum, nzero
         )
     elif method == 'rednoise':
         print("  Fitting red-noise model...")
         background = _fit_rednoise_background(
-            smoothed, wn_coord, freq_coord,
-            axnum, nzero, freq_dim_name, wn_dim_name
+            smoothed, wn_coord, freq_coord, axnum, nzero
         )
     elif method == 'hybrid':
         print("  Fitting hybrid model (polynomial low-freq, smoothing high-freq)...")
         background = _fit_hybrid_background(
-            smoothed, data, wn_coord, freq_coord, poly_degree,
-            axnum, nzero, freq_dim_name, wn_dim_name
+            smoothed, wn_coord, freq_coord, poly_degree, axnum, nzero
         )
     else:
         raise ValueError(f"Unknown method: {method}")
@@ -412,10 +365,8 @@ def estimate_background_parametric(data, method='polynomial', poly_degree=3,
     return background
 
 
-def _fit_polynomial_background(data, wn_coord, freq_coord, degree, freq_ax, nzero, freq_dim, wn_dim):
+def _fit_polynomial_background(data, wn_coord, freq_coord, degree, freq_ax, nzero):
     """Fit 2D polynomial to log-spectrum."""
-    from scipy import optimize
-
     # Create meshgrid
     if freq_ax == 0:
         # data is (frequency, wavenumber)
@@ -483,7 +434,7 @@ def _fit_polynomial_background(data, wn_coord, freq_coord, degree, freq_ax, nzer
     return xr.DataArray(background, dims=data.dims, coords=data.coords)
 
 
-def _fit_rednoise_background(data, wn_coord, freq_coord, freq_ax, nzero, freq_dim, wn_dim):
+def _fit_rednoise_background(data, wn_coord, freq_coord, freq_ax, nzero):
     """Fit red-noise model: P(k,f) = A(k) / (1 + (f/f0(k))^beta)."""
     # This is a simplified version - fit frequency spectrum for each wavenumber
 
@@ -538,19 +489,12 @@ def _fit_rednoise_background(data, wn_coord, freq_coord, freq_ax, nzero, freq_di
     return xr.DataArray(background, dims=data.dims, coords=data.coords)
 
 
-def _fit_hybrid_background(smoothed, original, wn_coord, freq_coord, poly_degree,
-                           freq_ax, nzero, freq_dim, wn_dim):
+def _fit_hybrid_background(smoothed, wn_coord, freq_coord, poly_degree, freq_ax, nzero):
     """Hybrid: extrapolate from smoothed background at very low freq, use smoothing elsewhere."""
     # Only fit to very low frequencies to avoid polynomial extrapolation issues
     # Transition frequency (cpd) - use polynomial only below this
     f_fit_max = 0.05  # Only fit polynomial to frequencies below 0.05 cpd
     f_transition = 0.08  # Blend to pure smoothing by 0.08 cpd
-
-    # Fit polynomial ONLY to low-frequency portion of the smoothed spectrum
-    freq_abs = np.abs(freq_coord)
-
-    # Create a modified smoothed spectrum where we only fit low frequencies
-    low_freq_mask = freq_abs <= f_fit_max
 
     # For polynomial fitting, we'll fit only to the low-frequency region
     # but evaluate on all frequencies
@@ -633,18 +577,6 @@ def _fit_hybrid_background(smoothed, original, wn_coord, freq_coord, poly_degree
         background[:, nzero] = np.nan
 
     return xr.DataArray(background, dims=smoothed.dims, coords=smoothed.coords)
-
-
-# def smooth_gaussian(data, sigma=1, freq_ax=None, freq_name=None):
-#     '''smoothing using a gaussian filter (from Isla)'''
-#     # fill in k=0 with the average of adjacent values for the purposes of smoothing
-#     datfill = (data.sel(k=-1).values + data.sel(k=1))/2.
-#     dat = data.where( dat.k != 0, datfill )
-#     # drop w=0
-#     dat = dat.where( dat.w !=0, drop=True)
-#     dat_smooth = gaussian_filter(dat, sigma=sigma)
-#     dat_smooth = xr.DataArray(dat_smooth, coords=dat.coords, dims=dat.dims)
-#     return dat_smooth
 
 
 def resolveWavesHayashi(varfft: xr.DataArray, nDayWin: int, spd: int) -> xr.DataArray:
@@ -1049,7 +981,6 @@ def genDispersionCurves(nWaveType=6, nPlanetaryWave=50, rlat=0, Ahe=[50, 25, 12]
             for wn in range(1, nPlanetaryWave + 1):
                 s = -20.0 * (wn - 1) * 2.0 / (nPlanetaryWave - 1) + 20.0
                 k = 2.0 * np.pi * s / ll
-                kn = k * L
 
                 # Anti-symmetric curves
                 if ww == 1:  # MRG wave
@@ -1203,13 +1134,6 @@ def eq_rossby_wave_dispersion(latitude, wavenumber, equivalent_depth):
     latr, perimeter, beta = get_params(latitude)
     k = 2.0 * np.pi * wavenumber / perimeter  # wavenumber in [rad m^{-1}]
     c = np.sqrt(g * equivalent_depth)  # phase speed, m/s
-    # if k < 0:
-    #     angular_frequency = (-1*beta*k)/(k*k + ((2*n +1)*beta)/c) # [rad s^{-1}]
-    #     period = (2.*pi)/(angular_frequency * 86400.)
-    #     frequency = 1 /  period # cycles per day
-    #     return frequency
-    # else:
-    #     return np.nan
     angular_frequency = (-1 * beta * k) / (
         k * k + ((2 * n + 1) * beta) / c
     )  # [rad s^{-1}]
@@ -1234,13 +1158,12 @@ def mrg_wave_dispersion(latitude, wavenumber, equivalent_depth):
     return frequency  # xr.where(k<0,frequency, np.nan)
 
 
-def kelvin_wave_mask(wavenumber_dim, frequency_dim, do_profiling=None):
+def kelvin_wave_mask(wavenumber_dim, frequency_dim):
     # define the function that will be used
     # for the dispersion curves
     dispersion_relation = kelvin_wave_dispersion
     # Create meshgrid of wavenumber and frequency
-    with optional_timer(do_profiling, "[kelvin_wave_mask] broadcast"):
-        wn, freq = xr.broadcast(wavenumber_dim, frequency_dim)
+    wn, freq = xr.broadcast(wavenumber_dim, frequency_dim)
 
     # KELVIN REGION:
     # Hard coded: Equivalent depths 8m & 90m
@@ -1252,47 +1175,32 @@ def kelvin_wave_mask(wavenumber_dim, frequency_dim, do_profiling=None):
     min_edepth = 8
     max_edepth = 90
 
-    # Frequency cutoffs: 17 and 2.5 cycles-per-day
-    # return frequencies for each wavenumber
-    # f1 = []
-    # f2 = []
-    # for k in wavenumber_dim:
-    #     f1.append(kelvin_wave_dispersion(lat, k, min_edepth))
-    #     f2.append(kelvin_wave_dispersion(lat, k, max_edepth))
-    # f1 = xr.DataArray(f1, dims=['wavenumber'], coords={'wavenumber': wavenumber_dim}).broadcast_like(freq)
-    # f2 = xr.DataArray(f2, dims=['wavenumber'], coords={'wavenumber': wavenumber_dim}).broadcast_like(freq)
-
-    with optional_timer(
-        do_profiling, "[kelvin_wave_mask] dispersion curves, broadcast 2"
-    ):
-        f1, f2 = get_dispersion_curves(
-            wavenumber_dim, dispersion_relation, lat, min_edepth, max_edepth
-        )
-        # Broadcast f1 and f2 to match freq dimensions
-        f1 = f1.broadcast_like(freq)
-        f2 = f2.broadcast_like(freq)
+    f1, f2 = get_dispersion_curves(
+        wavenumber_dim, dispersion_relation, lat, min_edepth, max_edepth
+    )
+    # Broadcast f1 and f2 to match freq dimensions
+    f1 = f1.broadcast_like(freq)
+    f2 = f2.broadcast_like(freq)
 
     # Create masks
-    with optional_timer(do_profiling, "[kelvin_wave_mask] masking"):
-        # Frequency/Period limits; not really needed for KW b/c dispersion bounds frequency
-        mask_freq = xr.where(
-            (np.abs(freq) >= 1 / max_period) & (np.abs(freq) <= 1 / min_period), 1, 0
-        )
-        # Dispersion Curve limits
-        mask_above_line = wn.copy().astype(int)
-        # Assuming wavenumber_dim, freq, f1, and f2 are xarray DataArrays
-        wav_sign = xr.where(wavenumber_dim < 0, -1, 1)
-        # Create masks for positive and negative wavenumbers
-        mask_positive = (freq > f1) & (freq < f2)
-        mask_negative = (freq < f1) & (freq > f2)
-        # Combine masks based on wavenumber sign
-        mask_above_line = xr.where(wav_sign < 0, mask_negative, mask_positive)
-        # Convert boolean to int (1 and 0) (not strictly necessary, but to be consistent)
-        mask_above_line = mask_above_line.astype(int)
-        # Wavenumber limits
-        mask_wavenumber = xr.where(
-            (np.abs(wn) >= min_wavenum) & (np.abs(wn) <= max_wavenum), 1, 0
-        )
+    # Frequency/Period limits; not really needed for KW b/c dispersion bounds frequency
+    mask_freq = xr.where(
+        (np.abs(freq) >= 1 / max_period) & (np.abs(freq) <= 1 / min_period), 1, 0
+    )
+    # Dispersion Curve limits
+    # Assuming wavenumber_dim, freq, f1, and f2 are xarray DataArrays
+    wav_sign = xr.where(wavenumber_dim < 0, -1, 1)
+    # Create masks for positive and negative wavenumbers
+    mask_positive = (freq > f1) & (freq < f2)
+    mask_negative = (freq < f1) & (freq > f2)
+    # Combine masks based on wavenumber sign
+    mask_above_line = xr.where(wav_sign < 0, mask_negative, mask_positive)
+    # Convert boolean to int (1 and 0) (not strictly necessary, but to be consistent)
+    mask_above_line = mask_above_line.astype(int)
+    # Wavenumber limits
+    mask_wavenumber = xr.where(
+        (np.abs(wn) >= min_wavenum) & (np.abs(wn) <= max_wavenum), 1, 0
+    )
 
     # Combine masks
     final_mask = mask_wavenumber & mask_freq & mask_above_line
@@ -1303,18 +1211,10 @@ def equatorial_rossby_wave_mask(wavenumber_dim, frequency_dim):
     dispersion_relation = eq_rossby_wave_dispersion
     lat = 0
     wn, freq = xr.broadcast(wavenumber_dim, frequency_dim)
-    # f1 = []
-    # f2 = []
     min_edepth = 8  # m
     max_edepth = 90
     min_wavenum = 1
     max_wavenum = 10
-    # for k in wavenumber_dim:
-    #     f1.append(eq_rossby_wave_dispersion(lat, k, min_edepth))
-    #     f2.append(eq_rossby_wave_dispersion(lat, k, max_edepth))
-    # f1 = np.array(f1)
-    # f2 = np.array(f2)
-
     f1, f2 = get_dispersion_curves(
         wavenumber_dim, dispersion_relation, lat, min_edepth, max_edepth
     )
@@ -1323,23 +1223,10 @@ def equatorial_rossby_wave_mask(wavenumber_dim, frequency_dim):
     f2 = f2.broadcast_like(freq)
 
     # Create masks
-    mask_freq = xr.where((np.abs(freq) >= 0), 1, 0)
-
     mask_wavenumber = xr.where(
         (np.abs(wn) >= min_wavenum) & (np.abs(wn) <= max_wavenum), 1, 0
     )
-
-    # mask_above_line = wn.copy().astype(int)
-
-    # for i, wav in enumerate(wavenumber_dim):
-    #     if wav > 0:
-    #         mask_above_line[i,:] = xr.where( (freq[i,:] < f1[i])&(freq[i,:] > f2[i]), 1, 0)
-    #     else:
-    #         mask_above_line[i,:] = xr.where( (freq[i,:] > f1[i])&(freq[i,:] < f2[i]), 1, 0)
-
-    ## Vectorize
     # Dispersion Curve limits
-    mask_above_line = wn.copy().astype(int)
     # Assuming wavenumber_dim, freq, f1, and f2 are xarray DataArrays
     wav_sign = xr.where(wavenumber_dim < 0, -1, 1)
     # Create masks for positive and negative wavenumbers
@@ -1349,11 +1236,8 @@ def equatorial_rossby_wave_mask(wavenumber_dim, frequency_dim):
     mask_above_line = xr.where(wav_sign < 0, mask_negative, mask_positive)
     # Convert boolean to int (1 and 0) (not strictly necessary, but to be consistent)
     mask_above_line = mask_above_line.astype(int)
-    ##
-
-    # mask_above_ten = xr.where(np.abs(wn)>10, 0, 1)
     # Combine masks
-    final_mask = mask_freq & mask_above_line & mask_wavenumber
+    final_mask = mask_above_line & mask_wavenumber
     return final_mask
 
 
@@ -1376,7 +1260,6 @@ def mrg_wave_mask(wavenumber_dim, frequency_dim):
         (np.abs(wn) >= min_wavenum) & (np.abs(wn) <= max_wavenum), 1, 0
     )
     # Dispersion Curve limits
-    mask_above_line = wn.copy().astype(int)
     # Assuming wavenumber_dim, freq, f1, and f2 are xarray DataArrays
     wav_sign = xr.where(wavenumber_dim < 0, -1, 1)
     # Create masks for positive and negative wavenumbers
