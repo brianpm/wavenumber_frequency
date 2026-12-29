@@ -723,68 +723,50 @@ def resolveWavesHayashi(varfft: xr.DataArray, nDayWin: int, spd: int) -> xr.Data
 
     logger.debug(f"[Hayashi] nDayWin: {nDayWin}, spd: {spd}")
     dimnames = varfft.dims
-    dimvf = varfft.shape
     mlon = len(varfft["wavenumber"])  # number of longitudes = numer of wavenumbers
-    N = len(varfft["frequency"])
-    k_dim_index = dimnames.index("wavenumber")
-    f_dim_index = dimnames.index("frequency")
-    logger.info(
-        f"[Hayashi] input dims is {dimnames}, {dimvf} || Input dtype: {varfft.dtype = }"
-    )
-    logger.info(f"[Hayashi] input coords is {varfft.coords}")
-    logger.debug(
-        f"[Hayashi] wavenumber axis is {k_dim_index}, frequency axis is {f_dim_index}"
-    )
+    logger.debug(f"[Hayashi] input dims is {dimnames}, {varfft.shape}, dtype {varfft.dtype}")
     if len(dimnames) != len(varfft.coords):
         logger.error("The size of varfft.coords is incorrect.")
         raise ValueError("STOP")
 
     # this is a reordering, use Ellipsis to allow arbitrary number of dimensions,
     # but we insist that the wavenumber and frequency dims are rightmost.
-    # Output wavenumbers are -mlon//2 ... mlon//2 and output frequencies are
-    # -N//2 ... N//2 cycles per segment. For even sizes the Nyquist value appears
-    # at both ends; for odd sizes there is no Nyquist.
-    kmax = mlon // 2
-    nfreq = np.arange(-(N // 2), N // 2 + 1)
-    vals = varfft.values
-    # negative wavenumbers (westward for positive frequency): fft (k, w) -> (-k, w)
-    west = vals[..., kmax:0:-1, :][..., nfreq % N]
-    # positive wavenumbers (eastward for positive frequency): fft (k, -w) -> (k, w)
-    east = vals[..., : kmax + 1, :][..., (-nfreq) % N]
-    varspacetime = np.concatenate([west, east], axis=-2)
-    logger.debug(f"[Hayashi] Shape after reordering: {varspacetime.shape}")
-    logger.debug(f"[Hayashi] Sum after reordering: {varspacetime.sum()}")
-    #  Create the real power spectrum pee = sqrt(real^2+imag^2)^2
-    logger.debug(
-        f"[Hayashi] calculate power by absolute value (i.e. sqrt(real**2 + imag**2))and squaring."
-    )
-    pee = (np.abs(varspacetime)) ** 2
-    logger.debug(
-        f"[Hayashi] sum of pee {pee.sum()}. Type of pee: {type(pee)} Dtype: {pee.dtype}"
-    )
-    logger.debug(f"[Hayashi] put into DataArray")
+    # Create the real power spectrum pee = sqrt(real^2+imag^2)^2;
+    # only the non-negative fft wavenumbers are needed.
+    pee = np.abs(varfft.values[..., : mlon // 2 + 1, :]) ** 2
+    pee, wave, nfreq = _hayashi_reorder(pee)
     # add meta data for use upon return
-    wave = np.arange(-(mlon // 2), (mlon // 2) + 1, 1, dtype=int)
-    freq = nfreq / nDayWin
-
-    logger.debug(f"[Hayashi] freq size is {freq.shape}.")
     odims = list(dimnames)
     odims[-2] = "wavenumber"
     odims[-1] = "frequency"
-    ocoords = {}
-    for c in varfft.coords:
-        logger.debug(f"[hayashi] working on coordinate {c}")
-        if (c != "wavenumber") and (c != "frequency"):
-            ocoords[c] = varfft[c]
-        elif c == "wavenumber":
-            ocoords["wavenumber"] = wave
-        elif c == "frequency":
-            ocoords["frequency"] = freq
-    pee = xr.DataArray(pee, dims=odims, coords=ocoords)
-    z = pee.copy()
-    z.loc[{"frequency": 0}] = np.nan
-    logger.debug(f"[Hayashi] Sum at the end (removing zero freq): {z.sum().item()}")
-    return pee
+    ocoords = {c: varfft[c] for c in varfft.coords if c not in ("wavenumber", "frequency")}
+    ocoords["wavenumber"] = wave
+    ocoords["frequency"] = nfreq / nDayWin
+    return xr.DataArray(pee, dims=odims, coords=ocoords)
+
+
+def _hayashi_reorder(power):
+    """Reorder power from fft order to wavenumber and frequency with propagation direction.
+
+    power: numpy array of power (real), whose two rightmost axes are
+        wavenumber: the non-negative fft wavenumbers only, 0 ... mlon//2
+                    (as from rfft, or the first mlon//2 + 1 of fft)
+        frequency: all N fft frequencies, in fft order
+
+    returns (reordered power, wavenumbers, frequencies in cycles per segment)
+
+    Output wavenumbers are -mlon//2 ... mlon//2 and output frequencies are
+    -N//2 ... N//2. For even sizes the Nyquist value appears at both ends;
+    for odd sizes there is no Nyquist. See resolveWavesHayashi for the convention.
+    """
+    kmax = power.shape[-2] - 1
+    N = power.shape[-1]
+    nfreq = np.arange(-(N // 2), N // 2 + 1)
+    # negative wavenumbers (westward for positive frequency): fft (k, w) -> (-k, w)
+    west = power[..., kmax:0:-1, :][..., nfreq % N]
+    # positive wavenumbers (eastward for positive frequency): fft (k, -w) -> (k, w)
+    east = power[..., (-nfreq) % N]
+    return np.concatenate([west, east], axis=-2), np.arange(-kmax, kmax + 1), nfreq
 
 
 def split_hann_taper(series_length, fraction):
@@ -860,12 +842,14 @@ def spacetime_power(
         2. If rmvLowFrq is True, detrend the data (but keep the mean value, as in NCL)
         3. and high-pass filter it.
         4. Construct symmetric/antisymmetric array if dosymmetries is True.
-        5. Construct overlapping window view of data.
-        6. Detrend the segments (strange enough, removing mean).
-        7. Apply taper in time dimension of windows (aka segments).
-        8. Fourier transform
-        9. Apply Hayashi reordering to get propagation direction & convert to power.
-       10. return DataArray with power.
+        For each overlapping segment of the data:
+        5. Detrend the segment (strange enough, removing mean).
+        6. Apply taper in time (and longitude, if lon_taper).
+        7. Fourier transform and convert to power.
+        Then:
+        8. Average the power over the segments.
+        9. Apply Hayashi reordering to get propagation direction.
+       10. Combine over latitude and return DataArray with power.
 
     Notes
     -----
@@ -924,148 +908,81 @@ def spacetime_power(
         data = rmvAnnualCycle(xdetr, spd, spd / segsize)
         # --> Tested and confirmed that this function gives same answer as NCL
 
-    dimsizes = data.sizes  # dict
-    lon_size = dimsizes["lon"]
-    lat_size = dimsizes["lat"]
-    lat_dim = data.dims.index("lat")
+    lon_size = data.sizes["lon"]
     if dosymmetries:
         data = decompose2SymAsym(data)
     # testing: pass -- Gets the same result as NCL.
-    logger.debug(
-        f"[spacetime_power] data shape after removing low frequencies: {data.shape}"
-    )
-    logger.debug(
-        f"[spacetime_power] variance of data before windowing: {np.var(data).item()}"
-    )
 
-    # 2. Windowing with the xarray "rolling" operation, and then limit overlap with `construct` to produce a new dataArray.
-    # WK99 recommend "2-month" overlap
-    # Shape of x_win: (_, lat, lon, segments: spd*segsize)
-    x_roll = data.rolling(time=segsize, min_periods=segsize)  # WK99 use 96-day window
-    assert (
-        segsize - noverlap > 0
-    ), f"Error, inconsistent specification of segsize and noverlap results in stride of {segsize-noverlap}, but must be > 0."
-    x_win = x_roll.construct("segments")
-    x_win = x_win.isel(time=slice(segsize - 1, None, segsize - noverlap))
+    # 2. Overlapping segments. WK99 use 96-day segments and recommend "2-month" overlap.
+    stride = segsize - noverlap
+    if stride <= 0:
+        raise ValueError(
+            f"Inconsistent segsize and noverlap: the stride is {stride} time steps, but must be > 0."
+        )
+    starts = range(0, data.sizes["time"] - segsize + 1, stride)
+    if len(starts) == 0:
+        raise ValueError(
+            f"The data has {data.sizes['time']} time steps, fewer than one segment ({segsize})."
+        )
+    logger.debug(f"[spacetime_power] {len(starts)} segments of {segsize} time steps")
 
-    logger.debug(f"[spacetime_power] x_win shape is {x_win.shape}")
-    # Additional detrend for each segment (there are no missing values, checked above):
-    x_win_detr = detrend(x_win.values, axis=-1, type="linear")
-    x_win = xr.DataArray(x_win_detr, dims=x_win.dims, coords=x_win.coords)
-    logger.debug(
-        f"[spacetime_power] x_win variance of segments: {np.var(x_win, axis=(1,2,3)).values}"
-    )
     # 3. Taper in time to make the signal periodic, as required for FFT.
-    # taper = np.hanning(segsize)  # WK seem to use some kind of stretched out hanning window; unclear if it matters
-    taper = split_hann_taper(segsize, time_taper)  # default 0.1 is close to NCL's 10% taper
-    x_wintap = x_win * taper  # would do XTAPER = (X - X.mean())*series_taper + X.mean()
-    # But since we have removed the mean, taper going to 0 is equivalent to taper going to the mean.
-    logger.debug(
-        f"[spacetime_power] x_wintap variance of segments: {np.var(x_wintap, axis=(1,2,3)).values}"
-    )
-
+    # Each segment has its mean removed (by the detrend), so a taper going to 0
+    # is equivalent to a taper going to the mean.
+    taper = split_hann_taper(segsize, time_taper)[:, np.newaxis, np.newaxis]  # default 0.1 is close to NCL's 10% taper
     if lon_taper:
-        x_wintap = x_wintap * xr.DataArray(split_hann_taper(lon_size, lon_taper), dims="lon")
+        taper = taper * split_hann_taper(lon_size, lon_taper)
 
-    # Do the transform using 2D FFT
-    # - normalize by dimension sizes
     # n_wave > lon_size zero-pads in longitude (regional=True)
     n_wave = n_circle if regional else lon_size
-    z = np.fft.fft2(x_wintap, s=(n_wave, segsize), axes=(2, 3)) / (n_wave * segsize)
+
+    # 4. One segment at a time: detrend, taper, transform, and accumulate the power,
+    # so memory use does not grow with the number of segments.
+    # The data is real, so the transform in longitude only needs the non-negative
+    # wavenumbers (rfft); these are all that the Hayashi reordering uses.
+    x = data.values
+    power = 0.0
+    for start in starts:
+        seg = detrend(x[start : start + segsize], axis=0, type="linear") * taper
+        z = np.fft.rfft2(seg, s=(segsize, n_wave), axes=(0, 2))  # (frequency, lat, wavenumber)
+        power = power + (z.real**2 + z.imag**2)
+    # mean over segments, and normalize the transform by the dimension sizes
+    power = power / (len(starts) * (n_wave * segsize) ** 2)
 
     # NOTE: with this normalization, the power spectral density should
-    #       be calculated as np.abs(z)**2 * dlon * dt * lon_size * segsize
+    #       be calculated as power * dlon * dt * lon_size * segsize
     #       where dt = 1/spd, so dt*segsize=[length of segment in time]
     #       and dlon = lon[1]-lon[0] (= size of longitude dimension in degrees)
     #       _When only the positive frequencies are used, also multiply by 2._
     # AND: the integral of the power spectral density is then equal to the variance
-    #      In this case, gets the variance of x_wintap; for suitably large segsize,
-    #      the tapering shouldn't matter much, so VAR[x_wintap] ≃ VAR[x_win]
-    # TEST OF INT[psd] = VAR[x_wintap]:
-    # dlon = x_wintap['lon'][1].item()-x_wintap['lon'][0].item()
-    # dt = 1/spd
-    # Nlon = lon_size
-    # Nt = segsize
-    # print(f"{dlon = }, {dt = }, {Nlon = }, {Nt = }")
-    # psd = (np.abs(z)**2) * dlon * dt * (Nlon * Nt)
-    # logger.debug(f"{psd.shape = }")
-    # variance = np.var(x_wintap, axis=(2,3))
-    # logger.debug(f"VARIANCE ARRAY IS LEFT AS: {variance.shape = }")
-    # kx = np.fft.fftfreq(Nlon, dlon)
-    # ky = np.fft.fftfreq(Nt, dt)
-    # psd_integral = np.sum(psd, axis=(2,3))* (kx[1]-kx[0]) * (ky[1]-ky[0])
-    # logger.debug(f"PSD_INTEGRAL SHAPE: {psd_integral.shape}")
-    # print(f"Variance of data (0,0): {variance[0,0]} -- Integral of spectrum: {psd_integral[0,0]}")
+    #      of the tapered segments; for suitably large segsize, the tapering
+    #      shouldn't matter much. (see scripts/parseval_test.py)
 
-    # z has both positive & negative frequencies : usually you'd take the positive in each dimension and double it
-
-    # Or do the transform with 2 steps (equivalent!)
-    # z = np.fft.fft(x_wintap, axis=2) / lon_size  # note that np.fft.fft() produces same answers as NCL cfftf
-    # z = np.fft.fft(z, axis=3) / segsize
-
-    z = xr.DataArray(
-        z,
-        dims=("time", "lat", "wavenumber", "frequency"),
-        coords={
-            "time": x_wintap["time"],
-            "lat": x_wintap["lat"],
-            "wavenumber": np.fft.fftfreq(n_wave, 1 / n_wave),
-            "frequency": np.fft.fftfreq(segsize, 1 / spd),
-        },
+    # 5. The FFT is returned in ``standard order``, with negative frequencies in the
+    # second half of the array. The usual np.fft.fftshift is INCORRECT TO GET THE
+    # PROPAGATION DIRECTION OF ZONAL WAVES (it ends up opposite in wavenumber), so
+    # apply the reordering per Hayashi to get the correct wave propagation convention.
+    power, wave, nfreq = _hayashi_reorder(np.moveaxis(power, 0, -1))
+    z_pee = xr.DataArray(
+        power,
+        dims=("lat", "wavenumber", "frequency"),
+        coords={"lat": data["lat"], "wavenumber": wave, "frequency": nfreq * spd / segsize},
     )
 
-    # The FFT is returned following ``standard order`` which has negative frequencies in second half of array.
-    #
-    # IMPORTANT:
-    # If this were typical 2D FFT, we would do the following to get the frequencies and reorder:
-    #         z_k = np.fft.fftfreq(x_wintap.shape[-2], 1/lon_size)
-    #         z_v = np.fft.fftfreq(x_wintap.shape[-1], 1)  # Assumes 1/(1-day) timestep
-    # reshape to get the frequencies centered
-    #         z_centered = np.fft.fftshift(z, axes=(2,3))
-    #         z_k_c = np.fft.fftshift(z_k)
-    #         z_v_c = np.fft.fftshift(z_v)
-    # and convert to DataArray as this:
-    #         d1 = list(x_win.dims)
-    #         d1[-2] = "wavenumber"
-    #         d1[-1] = "frequency"
-    #         c1 = {}
-    #         for d in d1:
-    #             if d in x_win.coords:
-    #                 c1[d] = x_win[d]
-    #             elif d == "wavenumber":
-    #                 c1[d] = z_k_c
-    #             elif d == "frequency":
-    #                 c1[d] = z_v_c
-    #         z_centered = xr.DataArray(z_centered, dims=d1, coords=c1)
-    # BUT THAT IS INCORRECT TO GET THE PROPAGATION DIRECTION OF ZONAL WAVES
-    # (in testing, it seems to end up opposite in wavenumber)
-    # Apply reordering per Hayashi to get correct wave propagation convention
-    #     this function is customized to expect z to be a DataArray
-    z_pee = resolveWavesHayashi(z, segsize // spd, spd)
-    # z_pee is spectral power already.
-    # z_pee is a DataArray w/ coordinate vars for wavenumber & frequency
-
-    # average over all available segments and sum over latitude
+    # combine over latitude
     # OUTPUT DEPENDS ON SYMMETRIES
     if dosymmetries:
         # multipy by 2 b/c we only used one hemisphere
-        z_symmetric = (
-            2.0
-            * z_pee.isel(lat=z_pee.lat < 0).mean(dim="time")
-        )
+        z_symmetric = 2.0 * z_pee.isel(lat=z_pee.lat < 0)
         z_symmetric = _apply_lat_aggregation(z_symmetric, lataggreg)
         z_symmetric.name = "power"
-        z_antisymmetric = (
-            2.0
-            * z_pee.isel(lat=z_pee.lat > 0).mean(dim="time")
-        )
+        z_antisymmetric = 2.0 * z_pee.isel(lat=z_pee.lat > 0)
         z_antisymmetric = _apply_lat_aggregation(z_antisymmetric, lataggreg)
         z_antisymmetric.name = "power"
         z_final = xr.concat([z_symmetric, z_antisymmetric], "component")
         z_final = z_final.assign_coords({"component": ["symmetric", "antisymmetric"]})
     else:
-        z_final = z_pee.mean(dim="time")
-        z_final = _apply_lat_aggregation(z_final, lataggreg)
+        z_final = _apply_lat_aggregation(z_pee, lataggreg)
     return z_final
 
 def _apply_lat_aggregation(d, lataggreg):
@@ -1248,28 +1165,8 @@ def get_dispersion_curves(
 
     """
     wavenumber_array = xr.DataArray(wavenumber_dim, dims=["wavenumber"])
-    # Calculate f1 and f2 in a vectorized manner
-    f1 = xr.apply_ufunc(
-        dispersion_relation,
-        lat,
-        wavenumber_array,
-        min_edepth,
-        input_core_dims=[[], ["wavenumber"], []],
-        vectorize=True,
-        dask="parallelized",
-        output_core_dims=[["wavenumber"]],
-    )
-
-    f2 = xr.apply_ufunc(
-        dispersion_relation,
-        lat,
-        wavenumber_array,
-        max_edepth,
-        input_core_dims=[[], ["wavenumber"], []],
-        vectorize=True,
-        dask="parallelized",
-        output_core_dims=[["wavenumber"]],
-    )
+    f1 = dispersion_relation(lat, wavenumber_array, min_edepth)
+    f2 = dispersion_relation(lat, wavenumber_array, max_edepth)
     return f1, f2
 
 

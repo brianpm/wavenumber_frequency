@@ -67,6 +67,23 @@ holed = data.copy()
 holed[5, 2, 3] = np.nan
 report("missing_values_raise", raises(lambda: wf.spacetime_power(holed), "missing values"))
 
+# --- too little data for one segment, or segments that do not advance
+report("short_data_raises", raises(lambda: wf.spacetime_power(data.isel(time=slice(0, 90))), "fewer than one segment"))
+report("no_stride_raises", raises(lambda: wf.spacetime_power(data, segsize=96, noverlap=96), "stride"))
+
+# --- resolveWavesHayashi (complex fft in, power out) agrees with spacetime_power
+seg = data.isel(time=slice(0, 96)).transpose("lat", "lon", "time")
+zfft = xr.DataArray(np.fft.fft2(seg.values, axes=(1, 2)) / (NLON * 96), dims=("lat", "wavenumber", "frequency"),
+                    coords={"lat": LATS, "wavenumber": np.fft.fftfreq(NLON, 1 / NLON), "frequency": np.fft.fftfreq(96, 1)})
+hay = wf.resolveWavesHayashi(zfft, 96, 1)
+k3 = np.cos(3 * np.deg2rad(data.lon.values)[None, :, None] - 2 * np.pi * 5 / 96 * np.arange(96)[None, None, :]) * np.ones((LATS.size, 1, 1))
+zk3 = zfft.copy(data=np.fft.fft2(k3, axes=(1, 2)) / (NLON * 96))
+pk = wf.resolveWavesHayashi(zk3, 96, 1).isel(lat=0)
+pk = pk.where(pk == pk.max(), drop=True)
+report("resolveWavesHayashi_direction", hay.dtype == np.float64 and hay.shape == (LATS.size, NLON + 1, 97)
+       and sorted(zip(pk.wavenumber.values.tolist(), np.round(pk.frequency.values, 4).tolist())) == [(-3, -0.0521), (3, 0.0521)],
+       f"eastward k=3 wave peaks at (k, f) = {sorted(zip(pk.wavenumber.values.tolist(), np.round(pk.frequency.values, 4).tolist()))}")
+
 # --- the whole-record detrend only matters for the low-frequency filter
 report("linear_trend_removed", np.allclose(wf.spacetime_power(data + 0.01 * data.time), ref))
 
