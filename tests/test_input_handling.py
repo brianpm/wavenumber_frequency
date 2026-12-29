@@ -141,5 +141,44 @@ freq, wavenum = wf.genDispersionCurves(Ahe=depths)
 k = wavenum[4, :, 0] / wf.radius  # [rad/m] at the equator
 found = (freq[4, :, 0] * 2 * np.pi / 86400 / k) ** 2 / wf.g
 report("dispersion_depth_order", np.allclose(found, depths), f"Kelvin equivalent depths {np.round(found, 2)}")
+report("dispersion_no_solution_is_nan", np.isnan(freq).any() and not (freq == 1e20).any())
+
+# --- genDispersionCurves agrees with the separately coded dispersion functions
+swk = wavenum[0, 0]  # the same 50 wavenumbers for every wave and depth
+ok = all(np.allclose(freq[i, j], fn(0, swk, he), equal_nan=True)
+         for j, he in enumerate(depths)
+         for i, fn in ((3, wf.eq_rossby_wave_dispersion), (4, wf.kelvin_wave_dispersion)))
+west = swk < 0  # the MRG wave is index 0, and only westward
+ok = ok and all(np.allclose(freq[0, j, west], wf.mrg_wave_dispersion(0, swk[west], he)) for j, he in enumerate(depths))
+report("dispersion_curves_agree", ok)
+
+# --- wave masks: symmetric about the origin, with a choice of propagation direction
+wn = xr.DataArray(np.arange(-36, 37), dims="wavenumber", coords={"wavenumber": np.arange(-36, 37)})
+fr = xr.DataArray(np.linspace(-0.5, 0.5, 97), dims="frequency", coords={"frequency": np.linspace(-0.5, 0.5, 97)})
+eastward = (wn * fr > 0).values  # (k, f) and (-k, -f) are the same eastward wave
+for name, fn, natural in (("kelvin", wf.kelvin_wave_mask, "eastward"), ("er", wf.equatorial_rossby_wave_mask, "westward"),
+                          ("mrg", wf.mrg_wave_mask, "westward")):
+    m = {d: fn(wn, fr, direction=d).values.astype(bool) for d in ("eastward", "westward", "both")}
+    ok = (np.array_equal(fn(wn, fr).values.astype(bool), m[natural]) and m[natural].any()
+          and not (m["eastward"] & ~eastward).any() and not (m["westward"] & eastward).any()
+          and np.array_equal(m["westward"], m["eastward"][::-1])  # mirror image in wavenumber
+          and np.array_equal(m["both"], m["eastward"] | m["westward"])
+          and all(np.array_equal(v, v[::-1, ::-1]) for v in m.values()))
+    report(f"mask_direction_{name}", ok, f"default {natural}, {int(m[natural].sum())} points")
+report("mask_bad_direction_raises", raises(lambda: wf.kelvin_wave_mask(wn, fr, direction="up"), "direction"))
+
+# --- parametric backgrounds do not depend on the order of the dimensions
+positive_spec = spec + 1 / (0.05 + np.abs(spec.frequency))
+for method in ("polynomial", "rednoise", "hybrid"):
+    a = wf.estimate_background_parametric(positive_spec, method=method, freq_name="frequency")
+    b = wf.estimate_background_parametric(positive_spec.T, method=method, freq_name="frequency")
+    report(f"background_{method}_dim_order", b.dims == positive_spec.T.dims and np.allclose(a, b.T, equal_nan=True, rtol=1e-9)
+           and bool(a.sel(frequency=0).isnull().all()) and int(a.isnull().sum()) == a.sizes["wavenumber"])
+try:
+    wf.smooth_wavefreq(positive_spec.values, freq_ax=1)
+    ok = False
+except TypeError:
+    ok = True
+report("smoothing_needs_dataarray", ok)
 
 sys.exit(FAIL != 0)

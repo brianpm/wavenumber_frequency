@@ -116,9 +116,7 @@ z = symmetric.sel(wavenumber=slice(-15, 15), frequency=slice(0.01, 0.8)).transpo
 fig, ax = plt.subplots()
 img = ax.contourf(z.wavenumber, z.frequency, z, levels=np.linspace(0.2, 3.0, 16), cmap="Spectral_r", extend="both")
 
-swfreq, swwn = wf.genDispersionCurves()
-swfreq = np.where(swfreq == 1e20, np.nan, swfreq)   # 1e20 marks points with no solution
-swwn = np.where(swwn == 1e20, np.nan, swwn)
+swfreq, swwn = wf.genDispersionCurves()             # NaN marks points with no solution
 for wave in (3, 4, 5):                               # use (0, 1, 2) for the antisymmetric component
     for depth in range(3):
         ax.plot(swwn[wave, depth], swfreq[wave, depth], color="darkgray")

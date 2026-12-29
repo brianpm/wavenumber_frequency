@@ -351,9 +351,9 @@ def build_dispersion_mask(
         ) from e
     # The builders use the Hayashi/plotting convention (+k eastward for f > 0), the
     # opposite of the numpy.fft.fft2 layout used here (module docstring), so evaluate
-    # them at -k. OR-ing with the (-k, -f) partner keeps the mask Hermitian; the ER
-    # builder only fills f > 0. Coordinates stay those of the inputs.
-    m = builder(-wn_da, freq_da) | builder(wn_da, -freq_da)
+    # them at -k. The builders' masks are symmetric about the origin, so the result
+    # is Hermitian. Coordinates stay those of the inputs.
+    m = builder(-wn_da, freq_da)
     return m.astype(np.float64).transpose("frequency", "wavenumber")
 
 
