@@ -401,11 +401,11 @@ def check_wave_variance_dispersion():
 
 
 # ─── Checks: input handling ──────────────────────────────────────────────────
-def _raises(fn, text):
-    """True if fn() raises a ValueError whose message contains text."""
+def _raises(fn, text, exc=ValueError):
+    """True if fn() raises exc (default ValueError) with a message that contains text."""
     try:
         fn()
-    except ValueError as e:
+    except exc as e:
         return text in str(e)
     return False
 
@@ -454,6 +454,36 @@ def check_input_handling():
            "raises ValueError")
 
 
+def check_regional_longitudes():
+    """The wavenumber is cycles per 360 degrees, whatever the longitudes span."""
+    print("\n[regional_longitudes]")
+    lon = np.arange(0, 180, 2.5)            # half the circle
+    t = np.arange(480) / 4.0                # days, 4 per day: 20 periods
+
+    def wave(cycles):                       # eastward, 6-day period, `cycles` across the domain
+        vals = np.cos(2 * np.pi * (cycles * lon[None, :] / 180.0 - t[:, None] / 6.0))
+        return xr.DataArray(vals, dims=("time", "lon"), coords={"time": t, "lon": lon})
+
+    z = fft_spacetime(wave(4), spd=4.0)
+    report("regional_wavenumbers", np.array_equal(np.sort(np.abs(z.wavenumber.values))[:3], [0, 2, 2]),
+           f"spacing {np.diff(np.sort(z.wavenumber.values))[0]} for 180 degrees")
+    kept = float(filter_wave(wave(4), "kelvin", spd=4.0, pad_zeros=0).var()) / float(wave(4).var())
+    gone = float(filter_wave(wave(10), "kelvin", spd=4.0, pad_zeros=0).var()) / float(wave(10).var())
+    report("regional_kelvin_box", kept > 0.99 and gone < 1e-20,
+           f"wavenumber 8 kept {kept:.4f}, wavenumber 20 kept {gone:.1e} (box is 1-14)")
+
+    whole = wave(4).isel(lon=slice(0, 4)).assign_coords(lon=[0.0, 90.0, 180.0, 270.0])
+    report("global_wavenumbers_integer", fft_spacetime(whole, 4.0).wavenumber.dtype.kind == "i"
+           and fft_spacetime(wave(4).drop_vars("lon"), 4.0).wavenumber.dtype.kind == "i",
+           "full circle, and no lon coordinate")
+    cyclic = wave(4).isel(lon=slice(0, 5)).assign_coords(lon=[0.0, 90.0, 180.0, 270.0, 360.0])
+    report("cyclic_point_raises", _raises(lambda: fft_spacetime(cyclic, 4.0), "more than a full circle"),
+           "raises ValueError")
+    report("spd_required", all(_raises(lambda f=f: f(wave(4)), "spd", TypeError)
+                               for f in (lambda d: filter_wave(d, "kelvin"), wave_variance)),
+           "filter_wave and wave_variance raise TypeError without spd")
+
+
 def check_nyquist_in_box():
     """Daily data: the wig_n1 box (periods from 1.8 days) reaches the Nyquist frequency."""
     rng = np.random.default_rng(1)
@@ -482,6 +512,7 @@ def main():
     checks = [
         check_input_handling,
         check_nyquist_in_box,
+        check_regional_longitudes,
         check_round_trip,
         check_parseval,
         check_linearity,

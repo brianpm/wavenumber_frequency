@@ -184,21 +184,32 @@ def fft_spacetime(data_padded: xr.DataArray, spd: float) -> xr.DataArray:
         The complex spectrum, with ``time`` replaced by ``frequency`` and
         ``lon`` by ``wavenumber``, in the same positions.
 
-        ``frequency`` is in cycles per day and ``wavenumber`` is the integer
-        number of cycles across the longitudes of the data, which is the
-        planetary wavenumber if they span the full circle. Both are in the
-        order of ``numpy.fft.fftfreq``.
+        ``frequency`` is in cycles per day and ``wavenumber`` is the
+        planetary wavenumber, in cycles per 360 degrees of longitude. Both
+        are in the order of ``numpy.fft.fftfreq``.
 
     Raises
     ------
     ValueError
-        If `data_padded` lacks a ``time`` or a ``lon`` dimension.
+        If `data_padded` lacks a ``time`` or a ``lon`` dimension, or if its
+        longitudes span more than 360 degrees.
 
     Notes
     -----
     The spectrum is the output of ``numpy.fft.fft2``, without normalization.
     In it, eastward waves have wavenumber and frequency of opposite signs; see
     the module documentation.
+
+    The extent of the data in longitude is the number of longitudes times
+    their spacing, taken from the ``lon`` coordinate, which must be in
+    degrees and evenly spaced. For data on the full circle the wavenumbers
+    are the integers. For data on part of it they are multiples of
+    360 / extent: 0, 2, 4, ... for 180 degrees of longitude. Without a
+    ``lon`` coordinate the data is taken to span the full circle.
+
+    The transform treats the data as periodic in longitude. Regional data
+    is not, so a field filtered from it is unreliable near its eastern and
+    western edges.
     """
     for d in ("time", "lon"):
         if d not in data_padded.dims:
@@ -212,8 +223,20 @@ def fft_spacetime(data_padded: xr.DataArray, spd: float) -> xr.DataArray:
     z = np.fft.fft2(data_padded.values, axes=(t_ax, x_ax))
 
     freq = np.fft.fftfreq(nt, d=1.0 / spd)          # cycles per day
-    wavenumber = np.fft.fftfreq(nx, d=1.0 / nx)     # integer wavenumbers
+    wavenumber = np.fft.fftfreq(nx, d=1.0 / nx)     # cycles across the data
     wavenumber = np.rint(wavenumber).astype(np.int64)
+    if "lon" in data_padded.coords and nx > 1:
+        # median: one jump in the coordinate (e.g. 357.5 to 0) does not matter.
+        # Rounded so that single-precision longitudes still give integers.
+        dlon = abs(float(np.median(np.diff(data_padded["lon"].values))))
+        extent = round(nx * dlon, 3)
+        if extent > 360:
+            raise ValueError(
+                f"longitudes span {extent} degrees, more than a full circle; "
+                "remove any repeated (cyclic) longitude"
+            )
+        if extent != 360:
+            wavenumber = wavenumber * (360.0 / extent)
 
     # Replace time/lon coords with frequency/wavenumber
     rename = {"time": "frequency", "lon": "wavenumber"}
@@ -349,7 +372,10 @@ def apply_mask_ifft(
 
     real_range = np.ptp(y.real)
     imag_amp = float(np.max(np.abs(y.imag)))
-    if real_range > 0 and imag_amp > imag_tol * real_range:
+    # Amplitude of the largest harmonic of the input: a floor for the comparison, so
+    # that a band holding nothing but roundoff is not reported as a bad mask.
+    floor = np.abs(fft_data.values).max() / (fft_data.sizes["frequency"] * fft_data.sizes["wavenumber"])
+    if imag_amp > imag_tol * max(real_range, floor):
         raise ValueError(
             f"inverse FFT imaginary residual too large: {imag_amp:.3e} "
             f"(real range {real_range:.3e}) — mask likely not Hermitian symmetric"
@@ -398,7 +424,7 @@ def trim_padding(
 def filter_wave(
     data: xr.DataArray,
     wave_type: str,
-    spd: float = 4.0,
+    spd: float,
     pad_zeros: int = 700,
     detrend: bool = False,
     remove_mean: bool = True,
@@ -412,14 +438,14 @@ def filter_wave(
     data : xarray.DataArray
         Data with ``time`` and ``lon`` dimensions and, optionally, ``lat``. It
         must be evenly sampled in time and without missing values. The
-        longitudes should span the full latitude circle.
+        longitudes, in degrees and evenly spaced, can span the full latitude
+        circle or part of it; see `fft_spacetime`.
     wave_type : str
         Name of a box in `RIOS_BERRIOS_FILTERS`: 'kelvin', 'advective',
         'wig_n1' or 'mrg'. If `filter_spec` is given, any name, which is only
         used to label the result.
-    spd : float, default 4.0
-        Sampling rate of `data`, in samples per day. Note that the default is
-        for 6-hourly data.
+    spd : float
+        Sampling rate of `data`, in samples per day.
     pad_zeros : int, default 700
         Number of zeros (time steps) appended in time before the transform.
     detrend : bool, default False
@@ -457,9 +483,10 @@ def filter_wave(
     Notes
     -----
     If `data` has a ``lat`` dimension, it is first averaged over the
-    latitudes, without weights. To keep the latitude dimension, use
-    `prepare_for_filter`, `fft_spacetime`, `apply_mask_ifft` and
-    `trim_padding` directly.
+    latitudes, without weights. An option to weight the average by area is
+    planned. To keep the latitude dimension, or to weight the average
+    yourself, use `prepare_for_filter`, `fft_spacetime`, `apply_mask_ifft`
+    and `trim_padding` directly.
 
     Examples
     --------
@@ -510,8 +537,8 @@ def filter_wave(
 
 def wave_variance(
     data: xr.DataArray,
+    spd: float,
     wave_types: Sequence[str] = tuple(RIOS_BERRIOS_FILTERS.keys()),
-    spd: float = 4.0,
     pad_zeros: int = 700,
     lat_bounds: tuple[float, float] | None = (-10, 10),
     detrend: bool = False,
@@ -526,12 +553,11 @@ def wave_variance(
     data : xarray.DataArray
         Data with ``time`` and ``lon`` dimensions and, optionally, ``lat``;
         see `filter_wave`.
+    spd : float
+        Sampling rate of `data`, in samples per day.
     wave_types : sequence of str, optional
         Names of the boxes in `RIOS_BERRIOS_FILTERS` to use. The default is
         all of them.
-    spd : float, default 4.0
-        Sampling rate of `data`, in samples per day. Note that the default is
-        for 6-hourly data.
     pad_zeros : int, default 700
         Number of zeros (time steps) appended in time before the transform.
     lat_bounds : pair of float or None, default (-10, 10)
@@ -570,6 +596,12 @@ def wave_variance(
     An average over latitudes that are symmetric about the equator removes
     antisymmetric waves such as the MRG wave. `wave_variance_dispersion`
     filters that wave from the antisymmetric part of the field.
+
+    The average over latitude has no weights. An option to weight it by
+    area is planned.
+
+    This function returns a Dataset and `wave_variance_dispersion` a dict.
+    A future version may make the two the same.
     """
     if "lat" in data.dims:
         merid = _select_lats(data, lat_bounds).mean(dim="lat")
@@ -841,6 +873,12 @@ def wave_variance_dispersion(data, spd, pad_zeros=700, lat_bounds=(-10, 10),
     latitudes and the mean of the southern latitudes. The other waves are
     filtered from the mean over all the latitudes. The advective band has no
     dispersion curve and keeps its box.
+
+    The averages over latitude have no weights. An option to weight them by
+    area is planned.
+
+    This function returns a dict and `wave_variance` a Dataset. A future
+    version may make the two the same.
     """
     d = _select_lats(data, lat_bounds).astype("float64")
     lat = d.lat.values

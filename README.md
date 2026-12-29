@@ -23,9 +23,19 @@ This makes the two modules importable from anywhere (`import wavenumber_frequenc
 | `examples/` | example scripts and the figures they produce |
 | `scripts/` | command-line drivers that take a data file as argument |
 | `tests/` | check scripts, each run with `python tests/<name>.py` |
+| `docs/` | API reference in HTML, built from the docstrings |
 | `notebooks/` | exploratory notebooks |
 | `data/` | twice-daily OLR test data from NCL |
 | `figures/` | spectra from CAM simulations, kept for reference |
+
+## Documentation
+
+Every function has a numpy-style docstring (`help(wf.spacetime_power)`). `docs/` holds the same reference as HTML, made with [pdoc](https://pdoc.dev): open `docs/index.html` in a browser. To rebuild it after changing a docstring, from the repository directory:
+
+```
+pip install pdoc
+pdoc -d numpy -o docs wavenumber_frequency_functions wave_filtering
+```
 
 ## Spectra
 
@@ -192,7 +202,9 @@ olr = xr.open_dataset("data/OLR.12hr_2yrs.wheeler.nc", decode_times=False)["olr"
 kelvin = wf.filter_wave(olr, "kelvin", spd=2, lat_bounds=(-10, 10))  # (time, lon)
 ```
 
-The data must be evenly sampled in time, with `spd` samples per day (the default is 4, for 6-hourly data), and have no missing values. The time coordinate can be of any type, and the latitudes in either order.
+The data must be evenly sampled in time, with `spd` samples per day, and have no missing values. The time coordinate can be of any type, and the latitudes in either order. The average over latitude has no weights.
+
+The longitudes can span the full circle or part of it. The wavenumber is always the planetary wavenumber (cycles per 360 degrees), found from the spacing of the `lon` coordinate, so a box means the same scales for regional and global data. The transform treats the data as periodic in longitude, so a field filtered from regional data is unreliable near its eastern and western edges.
 
 The named boxes are those of Rios-Berrios et al. (2022): `kelvin`, `advective`, `wig_n1` and `mrg` (see `RIOS_BERRIOS_FILTERS`). Any other box can be passed with `filter_spec`, for example an MJO band:
 
@@ -223,7 +235,7 @@ The masks available are:
 | `build_dispersion_mask` | Wheeler-Kiladis region between the 8 m and 90 m equivalent-depth curves | `kelvin`, `er`, `mrg` |
 | `build_dispersion_box_mask` | box intersected with the band between two equivalent-depth curves | `kelvin`, `wig_n1`, `mrg` (`advective` keeps its box) |
 
-`wave_variance` and `wave_variance_dispersion` return the variance in each band directly.
+`wave_variance` and `wave_variance_dispersion` return the variance in each band directly (the first as a Dataset and the second as a dict, which a future version may make the same).
 
 Every function has a docstring with its arguments, what it returns and its conventions; see for example `help(wf.filter_wave)`.
 
