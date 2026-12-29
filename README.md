@@ -34,8 +34,10 @@ Every function has a numpy-style docstring (`help(wf.spacetime_power)`). `docs/`
 
 ```
 pip install pdoc
-pdoc -d numpy -o docs wavenumber_frequency_functions wave_filtering
+pdoc -d numpy -t docs_template -o docs wavenumber_frequency_functions wave_filtering
 ```
+
+`docs_template/` gives the pages skymath.org's header, footer, colours and dark mode.
 
 ## Spectra
 
