@@ -37,6 +37,17 @@ def _axis_index(da: xr.DataArray, name: str) -> int:
     return da.dims.index(name)
 
 
+def _select_lats(data: xr.DataArray, lat_bounds) -> xr.DataArray:
+    """Latitudes within lat_bounds (inclusive; None for all), ordered south to north."""
+    data = data.sortby("lat")
+    if lat_bounds is not None:
+        lo, hi = sorted(lat_bounds)
+        data = data.sel(lat=slice(lo, hi))
+    if data.sizes["lat"] == 0:
+        raise ValueError(f"no latitudes within lat_bounds={lat_bounds}")
+    return data
+
+
 def prepare_for_filter(
     data: xr.DataArray,
     pad_zeros: int = 700,
@@ -54,6 +65,8 @@ def prepare_for_filter(
     time_axis = _axis_index(data, "time")
     n_time = data.sizes["time"]
     arr = data.values.astype(np.float64, copy=True)
+    if np.isnan(arr).any():
+        raise ValueError("input has missing values; fill or interpolate them first")
 
     if detrend:
         arr = _detrend(arr, axis=time_axis, type="linear")
@@ -66,14 +79,10 @@ def prepare_for_filter(
         pad = np.zeros(pad_shape, dtype=arr.dtype)
         arr = np.concatenate([arr, pad], axis=time_axis)
 
-    # Rebuild an xarray with a synthetic padded time coord (monotonic, keeps dt).
-    if n_time >= 2:
-        dt = float(data.time.values[1] - data.time.values[0])
-    else:
-        dt = 1.0
-    new_time = np.arange(n_time + pad_zeros, dtype=np.float64) * dt + float(data.time.values[0])
+    # The padded series gets an integer time index, so the time coordinate of the
+    # input can be of any type; trim_padding puts the original coordinate back.
     coords = {d: data.coords[d] for d in data.dims if d != "time"}
-    coords["time"] = new_time
+    coords["time"] = np.arange(n_time + pad_zeros)
     padded = xr.DataArray(arr, dims=data.dims, coords=coords, name=data.name)
     padded.attrs.update(data.attrs)
     return padded, n_time
@@ -153,6 +162,11 @@ def build_box_mask(
         dir_mask = np.ones_like(K, dtype=bool)
     else:
         raise ValueError(f"direction must be eastward/westward/both; got {direction!r}")
+    if direction != "both":
+        # An axis of even length has a Nyquist frequency (or wavenumber) of one sign
+        # only. A wave there has no direction, and selecting it for one sign of k
+        # would make the mask non-Hermitian, so leave it out.
+        dir_mask = dir_mask & np.isin(-F, f) & np.isin(-K, k)
 
     mask = (in_k & in_f & nonzero & dir_mask).astype(np.float64)
     return xr.DataArray(
@@ -177,13 +191,15 @@ def apply_mask_ifft(
     x_ax = _axis_index(fft_data, "wavenumber")
 
     # Broadcast mask onto fft_data (adds any extra dims like 'lat' automatically).
-    masked = fft_data * mask
+    # The mask must be on the wavenumbers and frequencies of fft_data exactly.
+    with xr.set_options(arithmetic_join="exact"):
+        masked = fft_data * mask
     y = np.fft.ifft2(masked.values, axes=(t_ax, x_ax))
 
     real_range = np.ptp(y.real)
     imag_amp = float(np.max(np.abs(y.imag)))
     if real_range > 0 and imag_amp > imag_tol * real_range:
-        raise AssertionError(
+        raise ValueError(
             f"inverse FFT imaginary residual too large: {imag_amp:.3e} "
             f"(real range {real_range:.3e}) — mask likely not Hermitian symmetric"
         )
@@ -210,7 +226,9 @@ def trim_padding(
 ) -> xr.DataArray:
     """Drop trailing padding and restore the original time/lon coordinates."""
     out = filtered.isel(time=slice(0, original_len))
-    out = out.assign_coords(time=reference_time.values, lon=reference_lon.values)
+    out = out.assign_coords(time=np.asarray(reference_time), lon=np.asarray(reference_lon))
+    for name, ref in (("time", reference_time), ("lon", reference_lon)):
+        out[name].attrs.update(getattr(ref, "attrs", {}))
     return out
 
 
@@ -232,13 +250,16 @@ def filter_wave(
     ``lat_bounds`` (inclusive) before filtering; use ``lat_bounds=None`` to average
     over all available latitudes.
     """
+    if filter_spec is None and wave_type not in RIOS_BERRIOS_FILTERS:
+        raise ValueError(
+            f"unknown wave_type {wave_type!r}: use one of {list(RIOS_BERRIOS_FILTERS)} "
+            "or give filter_spec"
+        )
     spec = filter_spec or RIOS_BERRIOS_FILTERS[wave_type]
+    attrs = dict(data.attrs)  # e.g. units, which the filtered field shares
 
     if "lat" in data.dims:
-        if lat_bounds is not None:
-            lo, hi = lat_bounds
-            data = data.sel(lat=slice(lo, hi))
-        data = data.mean(dim="lat")
+        data = _select_lats(data, lat_bounds).mean(dim="lat")
 
     padded, n_time_orig = prepare_for_filter(
         data, pad_zeros=pad_zeros, detrend=detrend, remove_mean=remove_mean,
@@ -254,6 +275,7 @@ def filter_wave(
     )
     out.name = f"{data.name or 'field'}_{wave_type}"
     out.attrs.update(
+        attrs,
         wave_type=wave_type,
         k_range=tuple(spec["k_range"]),
         period_range=tuple(spec["period_range"]),
@@ -279,9 +301,7 @@ def wave_variance(
       filtered_variance (wave_type,), var of each filtered field
     """
     if "lat" in data.dims:
-        if lat_bounds is not None:
-            data = data.sel(lat=slice(*lat_bounds))
-        merid = data.mean(dim="lat")
+        merid = _select_lats(data, lat_bounds).mean(dim="lat")
     else:
         merid = data
 
@@ -409,7 +429,7 @@ def build_dispersion_box_mask(wavenumber, frequency, wave_type, he=EQUIV_DEPTH):
     K, F = np.meshgrid(np.abs(np.asarray(wavenumber)), np.abs(np.asarray(frequency)))
     f1, f2 = (dispersion_freq_cpd(K, h, wave_type) for h in he)
     band = (F >= np.minimum(f1, f2)) & (F <= np.maximum(f1, f2))
-    out = box * band
+    out = box.copy(data=box.values * band)
     out.attrs.update(equivalent_depth_m=list(he))
     return out
 
@@ -420,13 +440,13 @@ def wave_variance_dispersion(data, spd, pad_zeros=700, lat_bounds=(-10, 10),
 
     Returns dict: total (variance of the lat_bounds mean), and per wave type the variance
     of the filtered field (MRG from the antisymmetric projection, all others from the mean).
-    Latitudes must be ascending and, within lat_bounds, symmetric about the equator.
+    Latitudes within lat_bounds must be symmetric about the equator.
     """
-    d = data.sel(lat=slice(*lat_bounds)).astype("float64")
+    d = _select_lats(data, lat_bounds).astype("float64")
     lat = d.lat.values
     if not (lat > 0).any() or not np.allclose(lat, -lat[::-1]):
         raise ValueError(
-            f"latitudes within {lat_bounds} must be ascending, symmetric about the "
+            f"latitudes within {lat_bounds} must be symmetric about the "
             f"equator and cover both hemispheres; got {lat}"
         )
     sym = d.mean("lat")

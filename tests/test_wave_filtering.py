@@ -25,6 +25,7 @@ from wave_filtering import (
     filter_wave,
     prepare_for_filter,
     trim_padding,
+    wave_variance,
     wave_variance_dispersion,
 )
 
@@ -308,7 +309,7 @@ def check_dispersion_mask_direction():
         mask = build_dispersion_mask(z.wavenumber, z.frequency, wt)
         try:
             y = apply_mask_ifft(z, mask).values  # raises if the mask is not Hermitian
-        except AssertionError as e:
+        except ValueError as e:
             report(f"dispersion_mask_direction_{wt}", False, str(e))
             continue
         err = {d: float(np.abs(y - w).max()) for d, w in wave.items()}
@@ -389,16 +390,98 @@ def check_wave_variance_dispersion():
     err = max(abs(out[name] - v) for name, v in expect.items())
     report("wave_variance_dispersion", err < 1e-9,
            "max_abs_err={:.2e}; ".format(err) + " ".join(f"{n}={out[n]:.3f}" for n in expect))
+    flipped = wave_variance_dispersion(da.isel(lat=slice(None, None, -1)), spd=_SYN["spd"], pad_zeros=0)
+    report("wave_variance_dispersion_lat_order", flipped == out, "north-to-south latitudes give the same variances")
     try:
-        wave_variance_dispersion(da.isel(lat=slice(None, None, -1)), spd=_SYN["spd"], pad_zeros=0)
+        wave_variance_dispersion(da.sel(lat=da.lat[da.lat >= 0]), spd=_SYN["spd"], pad_zeros=0)
         raised = False
     except ValueError:
         raised = True
-    report("wave_variance_dispersion_lat_guard", raised, "descending latitudes raise ValueError")
+    report("wave_variance_dispersion_lat_guard", raised, "one hemisphere only raises ValueError")
+
+
+# ─── Checks: input handling ──────────────────────────────────────────────────
+def _raises(fn, text):
+    """True if fn() raises a ValueError whose message contains text."""
+    try:
+        fn()
+    except ValueError as e:
+        return text in str(e)
+    return False
+
+
+def check_input_handling():
+    """Missing values, latitude order, time coordinate types, attributes, bad arguments."""
+    rng = np.random.default_rng(0)
+    lats = np.arange(-15, 16, 2.5)
+    da = xr.DataArray(rng.standard_normal((730, lats.size, 72)), dims=("time", "lat", "lon"),
+                      coords={"time": np.arange(730) / 2, "lat": lats, "lon": np.arange(72) * 5.0},
+                      name="olr", attrs={"units": "W m-2"})
+    da["time"].attrs["units"] = "days since 2000-01-01"
+    kw = dict(spd=2.0, lat_bounds=(-10, 10))
+    ref = filter_wave(da, "kelvin", **kw)
+
+    report("attrs_kept", ref.attrs.get("units") == "W m-2" and ref.time.attrs == da.time.attrs
+           and ref.attrs["wave_type"] == "kelvin", f"attrs {sorted(ref.attrs)}")
+
+    flipped = da.isel(lat=slice(None, None, -1))
+    report("lat_north_to_south", np.allclose(filter_wave(flipped, "kelvin", **kw), ref)
+           and np.allclose(wave_variance(flipped, spd=2.0).filtered_variance, wave_variance(da, spd=2.0).filtered_variance)
+           and wave_variance_dispersion(flipped, 2.0) == wave_variance_dispersion(da, 2.0),
+           "same results as south to north")
+    report("lat_bounds_empty", _raises(lambda: filter_wave(da, "kelvin", spd=2.0, lat_bounds=(40, 50)), "no latitudes"),
+           "raises ValueError")
+
+    holed = da.mean("lat")
+    holed[5, 3] = np.nan
+    report("missing_values", _raises(lambda: filter_wave(holed, "kelvin", spd=2.0), "missing values"), "raises ValueError")
+
+    # decoded time coordinates: datetime64 and cftime
+    times = {"datetime64": xr.date_range("2000-01-01", periods=730, freq="12h"),
+             "cftime": xr.date_range("2000-01-01", periods=730, freq="12h", calendar="noleap", use_cftime=True)}
+    for name, t in times.items():
+        out = filter_wave(da.assign_coords(time=t), "kelvin", **kw)
+        report(f"time_{name}", np.allclose(out.values, ref.values) and out.time.values[0] == t[0],
+               f"same result, time coordinate {type(out.time.values[0]).__name__}")
+
+    report("unknown_wave_type", _raises(lambda: filter_wave(da, "mjo", **kw), "unknown wave_type"), "raises ValueError")
+
+    z = fft_spacetime(prepare_for_filter(da.mean("lat"))[0], 2.0)
+    off = build_box_mask(z.wavenumber, z.frequency * (1 + 1e-12), (1, 14), (2.5, 20.0), "eastward")
+    report("mask_on_another_grid", _raises(lambda: apply_mask_ifft(z, off), ""), "raises ValueError")
+    half = build_box_mask(z.wavenumber, z.frequency, (1, 14), (2.5, 20.0), "eastward")
+    report("mask_not_hermitian", _raises(lambda: apply_mask_ifft(z, half.where(half.frequency > 0, 0)), "Hermitian"),
+           "raises ValueError")
+
+
+def check_nyquist_in_box():
+    """Daily data: the wig_n1 box (periods from 1.8 days) reaches the Nyquist frequency."""
+    rng = np.random.default_rng(1)
+    for nt in (730, 731):  # even and odd padded lengths
+        da = xr.DataArray(rng.standard_normal((nt, 72)), dims=("time", "lon"),
+                          coords={"time": np.arange(nt), "lon": np.arange(72) * 5.0})
+        z = fft_spacetime(prepare_for_filter(da, pad_zeros=PAD)[0], 1.0)
+        nyquist = float(np.abs(z.frequency).max())
+        ok = True
+        for wt, spec in RIOS_BERRIOS_FILTERS.items():
+            m = build_box_mask(z.wavenumber, z.frequency, **spec)
+            partner = m.values[np.ix_((-np.arange(m.shape[0])) % m.shape[0], (-np.arange(m.shape[1])) % m.shape[1])]
+            ok = ok and np.array_equal(m.values, partner)  # Hermitian
+            filter_wave(da, wt, spd=1.0, pad_zeros=PAD)   # raises if the result is not real
+        if (nt + PAD) % 2 == 0:
+            # only an even length has a row at exactly the Nyquist frequency: a wave there
+            # has no direction, so it is in a 'both' box but not in an eastward or westward one
+            one_way = build_box_mask(z.wavenumber, z.frequency, **RIOS_BERRIOS_FILTERS["wig_n1"])
+            both = build_box_mask(z.wavenumber, z.frequency, (1, 14), (1.8, 4.5), "both")
+            ok = ok and one_way.sel(frequency=-nyquist).sum() == 0 and both.sel(frequency=-nyquist).sum() > 0
+        report(f"nyquist_in_box_{nt + PAD}_samples", bool(ok),
+               f"all named boxes Hermitian and filter; highest frequency {nyquist:.4f} cpd")
 
 
 def main():
     checks = [
+        check_input_handling,
+        check_nyquist_in_box,
         check_round_trip,
         check_parseval,
         check_linearity,
