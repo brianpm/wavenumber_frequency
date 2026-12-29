@@ -1,0 +1,39 @@
+/* skymath.org palette (see skymath.org/css/style.css), light + dark */
+:root {
+    --pdoc-background: #fff;
+    --sky: #55bfea;
+    --leaf: #8fc74a;
+}
+[data-theme=dark] {
+    --pdoc-background: #1a1f2e;
+    color-scheme: dark;
+}
+
+.pdoc {
+    --text: #474e5d;
+    --muted: #6f6f6f;
+    --link: #1b7aa6;
+    --link-hover: #0f5c80;
+    --code: #f8f9fa;
+    --active: #e3f4fb;
+    --accent: #f4f6f8;
+    --accent2: #e3e6ea;
+    --nav-hover: rgba(85, 191, 234, .12);
+    --name: #1b7aa6;
+    --def: #5e8f24;
+    --annotation: #6f6f6f;
+}
+[data-theme=dark] .pdoc {
+    --text: #c4c8d4;
+    --muted: #9ba3b8;
+    --link: #55bfea;
+    --link-hover: #8fd6f3;
+    --code: #1e2434;
+    --active: #24405a;
+    --accent: #252b3b;
+    --accent2: #3a4155;
+    --nav-hover: rgba(85, 191, 234, .12);
+    --name: #55bfea;
+    --def: #8fc74a;
+    --annotation: #9ba3b8;
+}

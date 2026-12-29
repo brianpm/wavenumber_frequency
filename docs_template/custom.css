@@ -1,0 +1,177 @@
+/* skymath.org look for the pdoc API reference. Build: see README. */
+/* Dark-mode code colours: pygments 'github-dark', scoped to [data-theme=dark] */
+pre { line-height: 125%; }
+td.linenos .normal { color: #6e7681; background-color: #0d1117; padding-left: 5px; padding-right: 5px; }
+span.linenos { color: #6e7681; background-color: #0d1117; padding-left: 5px; padding-right: 5px; }
+td.linenos .special { color: #e6edf3; background-color: #6e7681; padding-left: 5px; padding-right: 5px; }
+span.linenos.special { color: #e6edf3; background-color: #6e7681; padding-left: 5px; padding-right: 5px; }
+[data-theme=dark] .pdoc-code .hll { background-color: #6e7681 }
+[data-theme=dark] .pdoc-code { color: #E6EDF3 }
+[data-theme=dark] .pdoc-code .c { color: #8B949E; font-style: italic } /* Comment */
+[data-theme=dark] .pdoc-code .err { color: #F85149 } /* Error */
+[data-theme=dark] .pdoc-code .esc { color: #E6EDF3 } /* Escape */
+[data-theme=dark] .pdoc-code .g { color: #E6EDF3 } /* Generic */
+[data-theme=dark] .pdoc-code .k { color: #FF7B72 } /* Keyword */
+[data-theme=dark] .pdoc-code .l { color: #A5D6FF } /* Literal */
+[data-theme=dark] .pdoc-code .n { color: #E6EDF3 } /* Name */
+[data-theme=dark] .pdoc-code .o { color: #FF7B72; font-weight: bold } /* Operator */
+[data-theme=dark] .pdoc-code .x { color: #E6EDF3 } /* Other */
+[data-theme=dark] .pdoc-code .p { color: #E6EDF3 } /* Punctuation */
+[data-theme=dark] .pdoc-code .ch { color: #8B949E; font-style: italic } /* Comment.Hashbang */
+[data-theme=dark] .pdoc-code .cm { color: #8B949E; font-style: italic } /* Comment.Multiline */
+[data-theme=dark] .pdoc-code .cp { color: #8B949E; font-weight: bold; font-style: italic } /* Comment.Preproc */
+[data-theme=dark] .pdoc-code .cpf { color: #8B949E; font-style: italic } /* Comment.PreprocFile */
+[data-theme=dark] .pdoc-code .c1 { color: #8B949E; font-style: italic } /* Comment.Single */
+[data-theme=dark] .pdoc-code .cs { color: #8B949E; font-weight: bold; font-style: italic } /* Comment.Special */
+[data-theme=dark] .pdoc-code .gd { color: #FFA198; background-color: #490202 } /* Generic.Deleted */
+[data-theme=dark] .pdoc-code .ge { color: #E6EDF3; font-style: italic } /* Generic.Emph */
+[data-theme=dark] .pdoc-code .ges { color: #E6EDF3; font-weight: bold; font-style: italic } /* Generic.EmphStrong */
+[data-theme=dark] .pdoc-code .gr { color: #FFA198 } /* Generic.Error */
+[data-theme=dark] .pdoc-code .gh { color: #79C0FF; font-weight: bold } /* Generic.Heading */
+[data-theme=dark] .pdoc-code .gi { color: #56D364; background-color: #0F5323 } /* Generic.Inserted */
+[data-theme=dark] .pdoc-code .go { color: #8B949E } /* Generic.Output */
+[data-theme=dark] .pdoc-code .gp { color: #8B949E } /* Generic.Prompt */
+[data-theme=dark] .pdoc-code .gs { color: #E6EDF3; font-weight: bold } /* Generic.Strong */
+[data-theme=dark] .pdoc-code .gu { color: #79C0FF } /* Generic.Subheading */
+[data-theme=dark] .pdoc-code .gt { color: #FF7B72 } /* Generic.Traceback */
+[data-theme=dark] .pdoc-code .g-Underline { color: #E6EDF3; text-decoration: underline } /* Generic.Underline */
+[data-theme=dark] .pdoc-code .kc { color: #79C0FF } /* Keyword.Constant */
+[data-theme=dark] .pdoc-code .kd { color: #FF7B72 } /* Keyword.Declaration */
+[data-theme=dark] .pdoc-code .kn { color: #FF7B72 } /* Keyword.Namespace */
+[data-theme=dark] .pdoc-code .kp { color: #79C0FF } /* Keyword.Pseudo */
+[data-theme=dark] .pdoc-code .kr { color: #FF7B72 } /* Keyword.Reserved */
+[data-theme=dark] .pdoc-code .kt { color: #FF7B72 } /* Keyword.Type */
+[data-theme=dark] .pdoc-code .ld { color: #79C0FF } /* Literal.Date */
+[data-theme=dark] .pdoc-code .m { color: #A5D6FF } /* Literal.Number */
+[data-theme=dark] .pdoc-code .s { color: #A5D6FF } /* Literal.String */
+[data-theme=dark] .pdoc-code .na { color: #E6EDF3 } /* Name.Attribute */
+[data-theme=dark] .pdoc-code .nb { color: #E6EDF3 } /* Name.Builtin */
+[data-theme=dark] .pdoc-code .nc { color: #F0883E; font-weight: bold } /* Name.Class */
+[data-theme=dark] .pdoc-code .no { color: #79C0FF; font-weight: bold } /* Name.Constant */
+[data-theme=dark] .pdoc-code .nd { color: #D2A8FF; font-weight: bold } /* Name.Decorator */
+[data-theme=dark] .pdoc-code .ni { color: #FFA657 } /* Name.Entity */
+[data-theme=dark] .pdoc-code .ne { color: #F0883E; font-weight: bold } /* Name.Exception */
+[data-theme=dark] .pdoc-code .nf { color: #D2A8FF; font-weight: bold } /* Name.Function */
+[data-theme=dark] .pdoc-code .nl { color: #79C0FF; font-weight: bold } /* Name.Label */
+[data-theme=dark] .pdoc-code .nn { color: #FF7B72 } /* Name.Namespace */
+[data-theme=dark] .pdoc-code .nx { color: #E6EDF3 } /* Name.Other */
+[data-theme=dark] .pdoc-code .py { color: #79C0FF } /* Name.Property */
+[data-theme=dark] .pdoc-code .nt { color: #7EE787 } /* Name.Tag */
+[data-theme=dark] .pdoc-code .nv { color: #79C0FF } /* Name.Variable */
+[data-theme=dark] .pdoc-code .ow { color: #FF7B72; font-weight: bold } /* Operator.Word */
+[data-theme=dark] .pdoc-code .pm { color: #E6EDF3 } /* Punctuation.Marker */
+[data-theme=dark] .pdoc-code .w { color: #6E7681 } /* Text.Whitespace */
+[data-theme=dark] .pdoc-code .mb { color: #A5D6FF } /* Literal.Number.Bin */
+[data-theme=dark] .pdoc-code .mf { color: #A5D6FF } /* Literal.Number.Float */
+[data-theme=dark] .pdoc-code .mh { color: #A5D6FF } /* Literal.Number.Hex */
+[data-theme=dark] .pdoc-code .mi { color: #A5D6FF } /* Literal.Number.Integer */
+[data-theme=dark] .pdoc-code .mo { color: #A5D6FF } /* Literal.Number.Oct */
+[data-theme=dark] .pdoc-code .sa { color: #79C0FF } /* Literal.String.Affix */
+[data-theme=dark] .pdoc-code .sb { color: #A5D6FF } /* Literal.String.Backtick */
+[data-theme=dark] .pdoc-code .sc { color: #A5D6FF } /* Literal.String.Char */
+[data-theme=dark] .pdoc-code .dl { color: #79C0FF } /* Literal.String.Delimiter */
+[data-theme=dark] .pdoc-code .sd { color: #A5D6FF } /* Literal.String.Doc */
+[data-theme=dark] .pdoc-code .s2 { color: #A5D6FF } /* Literal.String.Double */
+[data-theme=dark] .pdoc-code .se { color: #79C0FF } /* Literal.String.Escape */
+[data-theme=dark] .pdoc-code .sh { color: #79C0FF } /* Literal.String.Heredoc */
+[data-theme=dark] .pdoc-code .si { color: #A5D6FF } /* Literal.String.Interpol */
+[data-theme=dark] .pdoc-code .sx { color: #A5D6FF } /* Literal.String.Other */
+[data-theme=dark] .pdoc-code .sr { color: #79C0FF } /* Literal.String.Regex */
+[data-theme=dark] .pdoc-code .s1 { color: #A5D6FF } /* Literal.String.Single */
+[data-theme=dark] .pdoc-code .ss { color: #A5D6FF } /* Literal.String.Symbol */
+[data-theme=dark] .pdoc-code .bp { color: #E6EDF3 } /* Name.Builtin.Pseudo */
+[data-theme=dark] .pdoc-code .fm { color: #D2A8FF; font-weight: bold } /* Name.Function.Magic */
+[data-theme=dark] .pdoc-code .vc { color: #79C0FF } /* Name.Variable.Class */
+[data-theme=dark] .pdoc-code .vg { color: #79C0FF } /* Name.Variable.Global */
+[data-theme=dark] .pdoc-code .vi { color: #79C0FF } /* Name.Variable.Instance */
+[data-theme=dark] .pdoc-code .vm { color: #79C0FF } /* Name.Variable.Magic */
+[data-theme=dark] .pdoc-code .il { color: #A5D6FF } /* Literal.Number.Integer.Long */
+
+
+html, body { font-family: Lato, system-ui, sans-serif; }
+[data-theme=dark] body { color: #c4c8d4; }
+.pdoc { font-size: 1.0625rem; line-height: 1.6; }
+.pdoc code, .pdoc pre, .pdoc .attr, .pdoc .pdoc-code {
+    font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+.pdoc code { font-size: .82em; }
+.pdoc .attr { font-size: .9rem; }
+.pdoc a:hover { text-decoration: underline; text-underline-offset: 3px; }
+.pdoc .pdoc-button { border-color: var(--accent2); border-radius: 2em; color: var(--text); }
+.pdoc .pdoc-button:hover { border-color: var(--sky); }
+.pdoc input[type=search] {
+    border: 1px solid var(--accent2); border-radius: 2em; padding: .45rem 1rem;
+    background: var(--pdoc-background); color: var(--text);
+}
+.pdoc input[type=search]:focus { outline: 2px solid var(--sky); border-color: transparent; }
+.pdoc .attribution { margin-bottom: 1.5rem; }
+
+/* dark/light toggle, same look as skymath.org's */
+.theme-toggle {
+    background: var(--sky); border: 0; border-radius: 2em; cursor: pointer;
+    color: #fff; font-size: 1rem; line-height: 1; padding: .7em .8em; z-index: 1000;
+}
+.theme-toggle:hover { background: #474e5d; }
+.theme-toggle::before { content: "☀️"; }
+[data-theme=dark] .theme-toggle::before { content: "🌙"; }
+
+/* landing page */
+header.pdoc.landing { display: block; }
+header.landing h1 {
+    font-weight: 900; font-size: clamp(2rem, 5vw, 3.2rem); letter-spacing: -1px;
+    line-height: 1.05; margin: .2em 0 .25em; color: var(--text);
+}
+header.landing .lede { font-size: 1.35rem; font-weight: 300; font-style: italic; color: var(--link); margin: 0 0 .6rem; }
+header.landing .crumbs, header.landing .links { color: var(--muted); font-size: .95rem; margin: 0; }
+header.landing input[type=search] { display: block; width: 100%; font-size: 1.15rem; margin: 1.5rem 0 1rem; }
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr)); gap: 1.25rem; }
+.pdoc .tile {
+    display: block; padding: 1.5rem; border: 1px solid var(--accent2); border-radius: 12px;
+    color: var(--text); text-decoration: none; transition: transform .3s cubic-bezier(.25,.8,.25,1), box-shadow .3s, border-color .3s;
+}
+.pdoc .tile:hover { transform: translateY(-6px); box-shadow: 0 15px 30px rgba(0,0,0,.1); border-color: var(--sky); text-decoration: none; }
+.pdoc .tile h3 { font-family: "JetBrains Mono", ui-monospace, monospace; font-size: 1rem; font-weight: 600; color: var(--name); margin: 0 0 .5rem; }
+.pdoc .tile p { margin: 0; color: var(--muted); }
+@media (prefers-reduced-motion: reduce) { .pdoc .tile, .pdoc .tile:hover { transition: none; transform: none; } }
+
+/* numpydoc section headings (Parameters, Returns, ...) */
+.pdoc .docstring h6, .pdoc .docstring h5, .pdoc .docstring h4 { font-size: 1rem; font-weight: 700; color: var(--def); margin-top: 1.25rem; }
+
+/* A — "skin": pdoc's layout, recoloured: white sidebar, rounded signature cards */
+nav.pdoc { background: var(--pdoc-background); border-right: 1px solid var(--accent2); box-shadow: none; }
+nav.pdoc h2 { font-size: .8rem; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); margin-top: 1.5rem; }
+nav.pdoc li a { border-radius: 0 2em 2em 0; }
+nav.pdoc a:hover { color: var(--link); text-decoration: none; }
+.pdoc .modulename { font-weight: 900; letter-spacing: -.5px; }
+.pdoc .module-info .docstring > p:first-child { font-size: 1.2rem; font-weight: 300; }
+.pdoc .attr { background: var(--accent); border: 1px solid var(--accent2); border-radius: 10px; padding: .6rem 1rem; transition: border-color .3s; }
+.pdoc .attr:hover { filter: none; border-color: var(--sky); }
+.pdoc pre { border: 1px solid var(--accent2); border-radius: 8px; padding: .75rem 1rem; }
+
+:root { --bar: 72px; }
+body { padding-top: var(--bar); }
+header.sitebar {
+    position: fixed; inset: 0 0 auto 0; height: var(--bar); z-index: 1000; width: auto; max-width: none; margin: 0;
+    display: flex; align-items: center; gap: 1.5rem; padding: 0 1.5rem !important;
+    background: rgba(255,255,255,.95); border-bottom: 1px solid #e8e8e8; font-family: Lato, sans-serif;
+}
+[data-theme=dark] header.sitebar { background: rgba(26,31,46,.97); border-color: #3a4155; }
+.sitebar img { height: 44px; display: block; }
+.sitebar .links { display: flex; gap: 1.5rem; margin-left: auto; align-items: center; }
+.sitebar .links a { color: #6f8686; text-transform: uppercase; letter-spacing: 1px; text-decoration: none; }
+.sitebar .links a:hover { color: var(--sky); }
+.sitebar .links a.pill { background: var(--sky); color: #fff; padding: .7em 1.8em; border-radius: 2em; }
+.sitebar .links a.pill:hover { background: #474e5d; color: #fff; }
+[data-theme=dark] .sitebar .links a:not(.pill) { color: #9ba3b8; }
+@media (max-width: 769px) {
+    .sitebar .links a { display: none; }
+    .sitebar .links { margin-right: 4rem; }
+    #navtoggle { position: fixed; top: calc((var(--bar) - 40px) / 2); z-index: 1001; }
+}
+@media (min-width: 770px) { nav.pdoc { top: var(--bar); height: calc(100vh - var(--bar)); } }
+.pdoc * { scroll-margin: calc(var(--bar) + 1rem); }
+.sitefoot { background: #575859; color: #c9ccd1; padding: 2.5rem 1.5rem; text-align: center; font-size: 1rem; }
+[data-theme=dark] .sitefoot { background: #0f1320; }
+.sitefoot a { color: #71c8ec; }
+@media (min-width: 770px) { .sitefoot { margin-left: var(--sidebar-width); } }
+@media (min-width: 770px) { main.pdoc { min-height: calc(100vh - var(--bar) - 7rem); } }

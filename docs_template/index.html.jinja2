@@ -1,0 +1,26 @@
+{% extends "default/index.html.jinja2" %}
+{% block title %}wavenumber_frequency · API reference{% endblock %}
+{% block content %}
+    <header class="pdoc landing">
+        <p class="crumbs"><a href="https://skymath.org/">skymath.org</a> / <a href="https://skymath.org/resources.html">resources</a></p>
+        <h1>wavenumber_frequency</h1>
+        <p class="lede">Wheeler–Kiladis space–time spectra and equatorial wave filtering, with xarray.</p>
+        <p class="links"><a href="https://github.com/brianpm/wavenumber_frequency">Source on GitHub</a></p>
+        {% if search %}
+            <input type="search" placeholder="Search the API…" aria-label="search box">
+        {% endif %}
+    </header>
+    <main class="pdoc">
+        <div class="tiles">
+            {% for name, mod in all_modules.items() if not name.startswith("_") %}
+                <a class="tile" href="{{ name.replace(".","/") }}.html">
+                    <h3>{{ name }}</h3>
+                    <p>{{ mod.docstring.split("\n")[0] }}</p>
+                </a>
+            {% endfor %}
+        </div>
+    </main>
+    {% if search %}
+        {% include "search.html.jinja2" %}
+    {% endif %}
+{% endblock %}

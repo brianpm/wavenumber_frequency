@@ -1,0 +1,32 @@
+{% extends "default/frame.html.jinja2" %}
+{% block head %}
+    <link rel="icon" href="https://skymath.org/favicon-32x32.png">
+    <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Lato:ital,wght@0,300;0,400;0,700;0,900;1,300&family=JetBrains+Mono:wght@400;600&display=swap">
+    {# same localStorage key as skymath.org's js/theme.js, so the choice carries between site and docs #}
+    <script>try{localStorage.getItem('theme')==='dark'&&document.documentElement.setAttribute('data-theme','dark')}catch(e){}</script>
+{% endblock %}
+{% block body %}
+    {# copy of skymath.org's navigation.html; absolute URLs so a local build works too #}
+    <header class="sitebar">
+        <a href="https://skymath.org/"><img src="https://skymath.org/images/logo_b_nav.png" alt="skymath.org"></a>
+        <div class="links">
+            <a href="https://skymath.org/whatwedo.html">What I do</a>
+            <a href="https://skymath.org/ourwork.html">Projects</a>
+            <a href="https://skymath.org/aboutus.html">About</a>
+            <a class="pill" href="https://skymath.org/contact.html">Contact</a>
+            <button id="theme-toggle" class="theme-toggle" aria-label="Toggle dark mode" title="Toggle dark mode"></button>
+        </div>
+    </header>
+    {{ super() }}
+    <footer class="sitefoot">
+        Copyright © 2017–2026 Brian Medeiros · <a href="https://skymath.org/">skymath.org</a>
+    </footer>
+    <script>
+    document.addEventListener('click', e => {
+        if (!e.target.closest('#theme-toggle')) return;
+        const root = document.documentElement, dark = root.dataset.theme !== 'dark';
+        if (dark) root.dataset.theme = 'dark'; else delete root.dataset.theme;
+        try { localStorage.setItem('theme', dark ? 'dark' : 'light') } catch (_) {}
+    });
+    </script>
+{% endblock %}
